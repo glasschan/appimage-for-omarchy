@@ -112,6 +112,31 @@ class ElfSyntheticTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             elf.get_squashfs_offset(path)
 
+    def test_has_dwarfs_payload_v2_and_v1(self):
+        header = make_minimal_elf(e_shoff=0x40, e_shentsize=64, e_shnum=1)
+        for sig in (b'DWARFS\x02\x05', b'DWARFS\x01\x00'):
+            with self.subTest(sig=sig):
+                path = self.addCleanup_tmp(header + bytes(64) + sig + b'body')
+                self.assertTrue(elf.has_dwarfs_payload(path))
+
+    def test_has_dwarfs_payload_rejects_squashfs_and_false_positives(self):
+        header = make_minimal_elf(e_shoff=0x40, e_shentsize=64, e_shnum=1)
+        cases = [
+            ('squashfs-le', header + bytes(64) + b'hsqs\x00\x00\x00\x00'),
+            ('squashfs-be', header + bytes(64) + b'sqsh\x00\x00\x00\x00'),
+            ('ascii-symbol', header + bytes(64) + b'DWARFS_BLOCKSIZE'),
+            ('truncated-magic', header + bytes(64) + b'DWARFS'),
+            ('zero-offset', make_minimal_elf(e_shoff=0, e_shnum=0)
+             + b'DWARFS\x02\x05'),
+            ('truncated-elf', b'\x7fELF\x02\x01\x01'),
+            ('non-elf', b'DWARFS\x02\x05' + bytes(64)),
+        ]
+        for label, blob in cases:
+            with self.subTest(case=label):
+                path = self.addCleanup_tmp(blob)
+                self.assertFalse(elf.has_dwarfs_payload(path))
+        self.assertFalse(elf.has_dwarfs_payload('/nonexistent/app.AppImage'))
+
     def test_arch_x86_64(self):
         path = self.addCleanup_tmp(make_minimal_elf(e_machine=0x3E))
         self.assertEqual(elf.get_elf_arch(path), 'x86_64')

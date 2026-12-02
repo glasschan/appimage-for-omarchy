@@ -11,6 +11,7 @@ import struct
 
 APPIMAGE_TYPE1_MAGIC = b'\x41\x49\x01'  # 0x414901
 APPIMAGE_TYPE2_MAGIC = b'\x41\x49\x02'  # 0x414902
+DWARFS_MAGIC = b'DWARFS'
 
 
 def read_header(path: str, length: int = 64) -> bytes:
@@ -75,6 +76,26 @@ def get_squashfs_offset(path: str) -> int:
         raise ValueError(f'{path}: unsupported ELF class/data encoding')
 
     return e_shoff + e_shentsize * e_shnum
+
+
+def has_dwarfs_payload(path: str) -> bool:
+    """Return True when `path` is an ELF executable whose payload at the
+    section-header-table offset begins with a DwarFS header (`DWARFS`
+    followed by format major version 1 or 2)."""
+    try:
+        if read_header(path, 4) != b'\x7fELF':
+            return False
+        offset = get_squashfs_offset(path)
+        if offset <= 0:
+            return False
+        with open(path, 'rb') as f:
+            f.seek(offset)
+            sig = f.read(8)
+        return (len(sig) == 8
+                and sig[:6] == DWARFS_MAGIC
+                and sig[6] in (1, 2))
+    except (OSError, ValueError, struct.error):
+        return False
 
 
 def get_elf_arch(path: str) -> str:
