@@ -210,8 +210,9 @@ class ProvenanceRecordingTests(FakeXDGTestCase):
 class ClobberedDesktopRecoveryTests(FakeXDGTestCase):
     """An integrated app's .desktop gets clobbered by the app itself
     (VS Code forks rewrite Exec/TryExec to a mount-time path that is gone
-    after the app quits). list_installed() must recover it from apps.ini
-    and repair the .desktop in place."""
+    after the app quits). Read-only list_installed() recovers it from
+    apps.ini for display without writing; repair_entries() (or
+    list_installed(repair=True)) repairs the .desktop in place."""
 
     def setUp(self):
         super().setUp()
@@ -246,17 +247,24 @@ Terminal=false
     def test_recovery_when_tryexec_is_dead(self):
         appimage, desktop, _icon = self._install_with_record()
         self._clobber(desktop)
+        before = Path(desktop).read_text()
 
         listed = self.provider.list_installed()
 
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0].file_path, appimage)
+        # the read-only listing recovers the row for display but writes
+        # neither the desktop entry nor apps.ini
+        self.assertEqual(Path(desktop).read_text(), before)
+        record = Config.get_app_config(
+            _make_el(appimage, desktop_path=desktop))
+        self.assertNotIn('launch_backend_dir', record)
 
     def test_repair_restores_tryexec_exec_icon(self):
         _appimage, desktop, icon = self._install_with_record()
         self._clobber(desktop)
 
-        self.provider.list_installed()
+        self.provider.repair_entries()
 
         entry = DesktopEntry(path=desktop)
         self.assertEqual(entry.getTryExec(), _appimage)
@@ -282,7 +290,7 @@ Icon=/tmp/.mount_zzzz/zcode.png
 Type=Application
 ''')
 
-        self.provider.list_installed()
+        self.provider.repair_entries()
 
         entry = DesktopEntry(path=desktop)
         self.assertEqual(entry.getName(), 'ZCode')
@@ -293,9 +301,9 @@ Type=Application
         _appimage, desktop, _icon = self._install_with_record()
         self._clobber(desktop)
 
-        self.provider.list_installed()
+        self.provider.repair_entries()
         mtime_first = os.stat(desktop).st_mtime_ns
-        self.provider.list_installed()
+        self.provider.repair_entries()
         mtime_second = os.stat(desktop).st_mtime_ns
         self.assertEqual(mtime_first, mtime_second)
 
@@ -308,7 +316,7 @@ Type=Application
         _appimage, desktop, _icon = self._install_with_record()
         self._clobber(desktop)
 
-        self.provider.list_installed()
+        self.provider.repair_entries()
         record = Config.get_app_config(SimpleNamespace(
             file_path=_appimage, name='Fake App'))
         self.assertEqual(record.get('launch_backend_dir'),
@@ -316,7 +324,7 @@ Type=Application
 
         fresh = AppImageProvider()
         mtime_first = os.stat(desktop).st_mtime_ns
-        fresh.list_installed()
+        fresh.repair_entries()
         self.assertEqual(os.stat(desktop).st_mtime_ns, mtime_first)
 
     def test_recovery_skipped_when_recorded_appimage_missing(self):
@@ -324,11 +332,23 @@ Type=Application
         os.unlink(appimage)
         self._clobber(desktop)
 
-        listed = self.provider.list_installed()
+        listed = self.provider.repair_entries()
         self.assertEqual(listed, [])
         # desktop is NOT rewritten (no recovery happened)
         with open(desktop) as f:
             self.assertIn('/tmp/.mount_zzzz', f.read())
+
+    def test_foreign_clobbered_entry_is_not_repaired(self):
+        # no apps.ini record: this is someone else's desktop file, never
+        # plugin-owned, so even an explicit repair leaves it alone
+        _appimage, desktop, _icon = self.install_fake_app()
+        self._clobber(desktop)
+        before = Path(desktop).read_text()
+
+        listed = self.provider.repair_entries()
+
+        self.assertEqual(listed, [])
+        self.assertEqual(Path(desktop).read_text(), before)
 
 
 class ExecArgumentsTests(FakeXDGTestCase):
@@ -415,7 +435,7 @@ class EntryPointDirRepairTests(FakeXDGTestCase):
     """Ticket #34: the desktop entry's Exec points at the plugin backend
     directory recorded at integrate time; when that directory stops
     matching the CURRENT one (a plugin update that moved the install),
-    the next listing re-points the entry instead of leaving a dead Exec.
+    repair_entries() re-points the entry instead of leaving a dead Exec.
     Entries recorded before ticket #34 carry no key and are left alone:
     they adopt the entry point on their next update or re-integrate."""
 
@@ -452,11 +472,11 @@ X-AppImage-Version=1.0
                     return line[5:].strip()
         self.fail('no Exec line')
 
-    def test_moved_directory_is_repointed_on_the_next_listing(self):
+    def test_moved_directory_is_repointed_by_repair(self):
         gone = os.path.join(self.sandbox, 'old-plugin-install', 'backend')
         appimage, desktop, _icon = self._install_entry_point_app(gone)
 
-        listed = self.provider.list_installed()
+        listed = self.provider.repair_entries()
 
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0].exec_arguments, '--no-sandbox')
@@ -474,18 +494,31 @@ X-AppImage-Version=1.0
         gone = os.path.join(self.sandbox, 'old-plugin-install', 'backend')
         _appimage, desktop, _icon = self._install_entry_point_app(gone)
 
-        self.provider.list_installed()
+        self.provider.repair_entries()
         mtime_first = os.stat(desktop).st_mtime_ns
-        self.provider.list_installed()
+        self.provider.repair_entries()
         mtime_second = os.stat(desktop).st_mtime_ns
         self.assertEqual(mtime_first, mtime_second)
+
+    def test_readonly_listing_leaves_moved_directory_untouched(self):
+        gone = os.path.join(self.sandbox, 'old-plugin-install', 'backend')
+        appimage, desktop, _icon = self._install_entry_point_app(gone)
+        before = self._exec_of(desktop)
+
+        listed = self.provider.list_installed()
+
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(self._exec_of(desktop), before)
+        record = Config.get_app_config(_make_el(appimage,
+                                                desktop_path=desktop))
+        self.assertEqual(record['launch_backend_dir'], gone)
 
     def test_current_directory_is_left_alone(self):
         current = constants.backend_dir()
         appimage, desktop, _icon = self._install_entry_point_app(current)
         before = self._exec_of(desktop)
 
-        self.provider.list_installed()
+        self.provider.repair_entries()
 
         self.assertEqual(self._exec_of(desktop), before)
         self.assertTrue(os.path.isfile(desktop))
@@ -503,7 +536,7 @@ X-AppImage-Version=1.0
         })
         before = self._exec_of(desktop)
 
-        listed = self.provider.list_installed()
+        listed = self.provider.repair_entries()
 
         self.assertEqual(len(listed), 1)
         self.assertEqual(self._exec_of(desktop), before)

@@ -3,6 +3,6 @@
 #
 # One concern per module; the shared envelope helpers (JSON printing,
 # option validation, target resolution, the app-object normaliser and the
-# singletons every verb reads) live in envelope.py. cli.py stays the
-# public import surface: it re-exports every name the tests and
-# CONTRACT.md reference, so `omarchy_appimage.cli` keeps working.
+# singletons every verb reads) live in envelope.py. cli.py is only the
+# dispatch facade (USAGE, COMMANDS, main()); modules call each other's
+# defining symbols directly, and tests patch those defining modules.

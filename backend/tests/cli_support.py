@@ -10,7 +10,8 @@
 import io
 from contextlib import redirect_stderr, redirect_stdout
 
-from omarchy_appimage import cli
+from omarchy_appimage.commands.envelope import OperationError, UsageError
+from omarchy_appimage.provider import InternalError
 
 
 class InProcessCliMixin:
@@ -21,10 +22,10 @@ class InProcessCliMixin:
         with redirect_stdout(out), redirect_stderr(err):
             try:
                 code = func(args)
-            except cli.UsageError as e:
+            except UsageError as e:
                 err.write(f'Error: {e}\n')
                 code = 2
-            except (cli.OperationError, cli.InternalError) as e:
+            except (OperationError, InternalError) as e:
                 err.write(f'Error: {e}\n')
                 code = 1
         return out.getvalue(), err.getvalue(), code

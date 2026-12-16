@@ -17,7 +17,10 @@ from unittest import mock
 from cli_support import InProcessCliMixin
 from helpers import (FakeXDGTestCase, FixtureHTTPServer, download_fixture)
 
-from omarchy_appimage import cli, net
+from omarchy_appimage import net
+from omarchy_appimage.commands.envelope import appimage_provider
+from omarchy_appimage.commands.settings import cmd_set_update_source
+from omarchy_appimage.commands.update import cmd_update
 
 
 class UpdateFlowTests(InProcessCliMixin, FakeXDGTestCase):
@@ -68,7 +71,7 @@ class UpdateFlowTests(InProcessCliMixin, FakeXDGTestCase):
         """A custom GithubUpdater source (wins over the fixture's
         embedded gh-releases-zsync string)."""
         out, err, code = self.run_cmd(
-            cli.cmd_set_update_source,
+            cmd_set_update_source,
             ['neovim', '--manager', 'GithubUpdater', 'repo=owner/repo',
              'repo_filename=nvim-updated*.appimage',
              'allow_prereleases=false', '--json'])
@@ -105,9 +108,9 @@ class UpdateFlowTests(InProcessCliMixin, FakeXDGTestCase):
             json.dumps({'neovim.desktop': 'v0.11.3|10996216'}))
 
         with release, mock.patch.object(
-                cli.appimage_provider, 'apply_release_version',
-                wraps=cli.appimage_provider.apply_release_version) as spy:
-            out, err, code = self.run_cmd(cli.cmd_update,
+                appimage_provider, 'apply_release_version',
+                wraps=appimage_provider.apply_release_version) as spy:
+            out, err, code = self.run_cmd(cmd_update,
                                           ['neovim', '--yes', '--json'])
         self.assertEqual(code, 0, err)
         # the manager's release tag is offered as the version (the fixture
@@ -142,7 +145,7 @@ class UpdateFlowTests(InProcessCliMixin, FakeXDGTestCase):
         # the served release is now installed -> up-to-date (exit 0):
         # the asset digest matches the local file
         with release:
-            out, err, code = self.run_cmd(cli.cmd_update,
+            out, err, code = self.run_cmd(cmd_update,
                                           ['neovim', '--yes', '--json'])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['result'], 'up-to-date')
@@ -154,7 +157,7 @@ class UpdateFlowTests(InProcessCliMixin, FakeXDGTestCase):
 
         with self._github_release_patch(url, body):
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['neovim', '--yes', '--keep-both', '--json'])
+                cmd_update, ['neovim', '--yes', '--keep-both', '--json'])
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(payload['result'], 'updated')

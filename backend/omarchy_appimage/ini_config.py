@@ -10,26 +10,54 @@ import configparser
 import hashlib
 import logging
 import os
+from contextlib import contextmanager
 
 from . import constants
+from .settings import file_lock
 from .utils import atomic_write
 
 
 class Config:
     parser = configparser.ConfigParser(interpolation=None)
+    _cache_key = None
 
     @classmethod
     def path(cls) -> str:
         return constants.app_config_path()
 
     @classmethod
-    def refresh(cls):
-        cls.parser = configparser.ConfigParser(interpolation=None)
-        if os.path.exists(cls.path()):
+    def _stat_key(cls, path: str):
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            return (path, None, None, None)
+        except OSError as e:
+            logging.debug('Could not stat %s: %s', path, e)
+            return None
+        return (path, st.st_mtime_ns, st.st_ctime_ns, st.st_size,
+                getattr(st, 'st_ino', None))
+
+    @classmethod
+    @contextmanager
+    def transaction(cls):
+        """Exclusive cross-process lock for an apps.ini read-modify-write."""
+        with file_lock(cls.path()):
+            yield
+
+    @classmethod
+    def refresh(cls, force: bool = False):
+        path = cls.path()
+        key = cls._stat_key(path)
+        if not force and key is not None and key == cls._cache_key:
+            return
+        parser = configparser.ConfigParser(interpolation=None)
+        if key != (path, None, None, None):
             try:
-                cls.parser.read(cls.path(), encoding='utf-8')
+                parser.read(path, encoding='utf-8')
             except Exception as e:
-                logging.warning('Could not parse %s: %s', cls.path(), e)
+                logging.warning('Could not parse %s: %s', path, e)
+        cls.parser = parser
+        cls._cache_key = key
 
     @classmethod
     def write(cls):
@@ -37,7 +65,10 @@ class Config:
         buf = io.StringIO()
         cls.parser.write(buf)
         logging.debug('Writing config to %s', cls.path())
-        atomic_write(cls.path(), buf.getvalue().encode('utf-8'))
+        with file_lock(cls.path()):
+            atomic_write(cls.path(), buf.getvalue().encode('utf-8'),
+                         mode=0o600)
+            cls._cache_key = cls._stat_key(cls.path())
 
     @staticmethod
     def get_app_hash(el) -> str:
@@ -53,13 +84,14 @@ class Config:
 
     @classmethod
     def delete_app_config(cls, el):
-        cls.refresh()
-        h = cls.get_app_hash(el)
-        for section in (f'app.{h}', f'app.{h}.update_manager'):
-            if cls.parser.has_section(section):
-                logging.debug('Deleting config section %s', section)
-                cls.parser.remove_section(section)
-        cls.write()
+        with cls.transaction():
+            cls.refresh(force=True)
+            h = cls.get_app_hash(el)
+            for section in (f'app.{h}', f'app.{h}.update_manager'):
+                if cls.parser.has_section(section):
+                    logging.debug('Deleting config section %s', section)
+                    cls.parser.remove_section(section)
+            cls.write()
 
     @classmethod
     def iter_app_records(cls):
@@ -71,26 +103,29 @@ class Config:
         list_installed uses it to recover apps whose .desktop was clobbered
         by the app itself."""
         cls.refresh()
-        for section in cls.parser.sections():
+        parser = cls.parser
+        for section in parser.sections():
             if not section.startswith('app.'):
                 continue
             if section.endswith('.update_manager'):
                 continue
-            yield section, dict(cls.parser[section])
+            yield section, dict(parser[section])
 
     @classmethod
     def set_app_config(cls, el, data: dict):
-        cls.refresh()
-        h = cls.get_app_hash(el)
-        data = dict(data)
-        # el.name is the default only: on the update path the element IS the
-        # downloaded file, so its name is the literal "update". A caller
-        # that knows the real name (commit_install, from the desktop entry
-        # it just wrote) passes it in `data` and it wins here.
-        data.setdefault('name', el.name)
-        data['file_path'] = el.file_path
-        cls.parser[f'app.{h}'] = data
-        cls.write()
+        with cls.transaction():
+            cls.refresh(force=True)
+            h = cls.get_app_hash(el)
+            data = dict(data)
+            # el.name is the default only: on the update path the element IS
+            # the downloaded file, so its name is the literal "update". A
+            # caller that knows the real name (commit_install, from the
+            # desktop entry it just wrote) passes it in `data` and it wins
+            # here.
+            data.setdefault('name', el.name)
+            data['file_path'] = el.file_path
+            cls.parser[f'app.{h}'] = data
+            cls.write()
 
     # update-manager sections store the per-app update source chosen with
     # --set-update-source; the `manager` key names the UpdateManager class
@@ -106,24 +141,27 @@ class Config:
 
     @classmethod
     def set_app_update_config(cls, el, manager_name: str, data: dict):
-        cls.refresh()
-        h = cls.get_app_hash(el)
-        k = f'app.{h}.update_manager'
-        if cls.parser.has_section(k):
-            cls.parser.remove_section(k)
-        cls.parser.add_section(k)
-        cls.parser[k]['manager'] = str(manager_name)
-        for key, value in data.items():
-            if isinstance(value, bool):
-                value = 'true' if value else 'false'
-            cls.parser[k][key] = str(value)
-        logging.debug('Writing update config %s: %s', k, dict(cls.parser[k]))
-        cls.write()
+        with cls.transaction():
+            cls.refresh(force=True)
+            h = cls.get_app_hash(el)
+            k = f'app.{h}.update_manager'
+            if cls.parser.has_section(k):
+                cls.parser.remove_section(k)
+            cls.parser.add_section(k)
+            cls.parser[k]['manager'] = str(manager_name)
+            for key, value in data.items():
+                if isinstance(value, bool):
+                    value = 'true' if value else 'false'
+                cls.parser[k][key] = str(value)
+            logging.debug('Writing update config %s: %s', k,
+                          dict(cls.parser[k]))
+            cls.write()
 
     @classmethod
     def delete_app_update_config(cls, el):
-        cls.refresh()
-        k = f'app.{cls.get_app_hash(el)}.update_manager'
-        if cls.parser.has_section(k):
-            cls.parser.remove_section(k)
-        cls.write()
+        with cls.transaction():
+            cls.refresh(force=True)
+            k = f'app.{cls.get_app_hash(el)}.update_manager'
+            if cls.parser.has_section(k):
+                cls.parser.remove_section(k)
+            cls.write()

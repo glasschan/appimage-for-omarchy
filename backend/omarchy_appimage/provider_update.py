@@ -6,6 +6,7 @@ import logging
 
 from . import extractor, updaters
 from .desktop_entry import DesktopEntry
+from .ini_config import Config
 from .provider_types import (AppImageListElement, AppImageUpdateLogic,
                              InternalError, _HASH_SUFFIX_RE)
 
@@ -120,6 +121,18 @@ class UpdateMixin:
         self.apply_release_version(list_element,
                                    getattr(manager, 'available_version', ''))
         self.install_file(list_element, before_replace=before_replace)
+
+        if keep_both:
+            # The new copy is a separate apps.ini section (keyed by its
+            # path), so the old app's update source must be copied too or
+            # the next --update on the new copy has no update method.
+            old_update_config = Config.get_app_update_config(el)
+            manager_name = old_update_config.get('manager', '')
+            if manager_name:
+                Config.set_app_update_config(
+                    list_element, manager_name,
+                    {k: v for k, v in old_update_config.items()
+                     if k != 'manager'})
 
         list_element.updating_from = None
 

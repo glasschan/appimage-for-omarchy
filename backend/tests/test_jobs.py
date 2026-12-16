@@ -23,7 +23,11 @@ import helpers
 from helpers import FakeXDGTestCase, FixtureHTTPServer, download_fixture
 from cli_support import InProcessCliMixin
 
-from omarchy_appimage import cli, extractor, jobs, net, updaters, utils
+from omarchy_appimage import cli, extractor, janitor, jobs, net, updaters, utils
+from omarchy_appimage.commands import jobs as jobs_commands
+from omarchy_appimage.commands.envelope import appimage_provider
+from omarchy_appimage.commands.jobs import _job_entrypoint
+from omarchy_appimage.commands.update import cmd_update, run_update
 from omarchy_appimage.ini_config import Config
 
 BACKEND_DIR = helpers.BACKEND_DIR
@@ -414,11 +418,11 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
 
     def test_job_started_json_document(self):
         with mock.patch.object(
-                cli, '_spawn_update_job',
+                jobs_commands, '_spawn_update_job',
                 return_value=(4242, '/jobs/fakeapp.json',
                               '/jobs/fakeapp.log')) as spawn:
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['fakeapp', '--yes', '--json', '--async'])
+                cmd_update, ['fakeapp', '--yes', '--json', '--async'])
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(payload, {
@@ -437,24 +441,24 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
                                       log_fd=mock.ANY, kill_running=False)
 
     def test_job_started_plain_text(self):
-        with mock.patch.object(cli, '_spawn_update_job',
+        with mock.patch.object(jobs_commands, '_spawn_update_job',
                                return_value=(4242, '/j.json', '/j.log')):
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['fakeapp', '--yes', '--async'])
+                cmd_update, ['fakeapp', '--yes', '--async'])
         self.assertEqual(code, 0, err)
         self.assertIn('Update job started', out)
         self.assertIn('fakeapp.desktop', out)
 
     def test_async_json_still_requires_yes(self):
         out, err, code = self.run_cmd(
-            cli.cmd_update, ['fakeapp', '--json', '--async'])
+            cmd_update, ['fakeapp', '--json', '--async'])
         self.assertEqual(code, 2)
         self.assertEqual(json.loads(out)['result'], 'error')
 
     def test_active_job_refusal(self):
         seeded = self._seed_active_job()
         out, err, code = self.run_cmd(
-            cli.cmd_update, ['fakeapp', '--yes', '--json', '--async'])
+            cmd_update, ['fakeapp', '--yes', '--json', '--async'])
         self.assertEqual(code, 1)
         payload = json.loads(out)
         self.assertEqual(payload['result'], 'error')
@@ -485,9 +489,9 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
         holder = jobs.open_job_log_fd('fakeapp.desktop')
         os.write(holder, b'first job output\n')
         try:
-            with mock.patch.object(cli, '_spawn_update_job') as spawn:
+            with mock.patch.object(jobs_commands, '_spawn_update_job') as spawn:
                 out, err, code = self.run_cmd(
-                    cli.cmd_update,
+                    cmd_update,
                     ['fakeapp', '--yes', '--json', '--async'])
             spawn.assert_not_called()
         finally:
@@ -505,7 +509,7 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
         holder = jobs.open_job_log_fd('fakeapp.desktop')
         try:
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['fakeapp', '--yes', '--async'])
+                cmd_update, ['fakeapp', '--yes', '--async'])
         finally:
             os.close(holder)
         self.assertEqual(code, 1)
@@ -521,8 +525,8 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
         # and must stay side-effect free. Driven through main(), because
         # that is the layer whose catch-all used to swallow it.
         self.install_fake_app(desktop_name='my app', app_name='Spaced')
-        with mock.patch.object(cli.janitor, 'sweep') as sweep, \
-                mock.patch.object(cli, '_spawn_update_job') as spawn:
+        with mock.patch.object(janitor, 'sweep') as sweep, \
+                mock.patch.object(jobs_commands, '_spawn_update_job') as spawn:
             out, err, code = self.run_cmd(
                 cli.main,
                 ['appimage', '--update', 'my app', '--yes', '--json',
@@ -551,7 +555,7 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
         self.assertNotIn('Traceback', err)
 
     def _set_source(self, url):
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater', {'url': url})
 
     def test_skipped_running_terminal_document(self):
@@ -568,9 +572,9 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
                 mock.patch.object(
                     updaters.StaticFileUpdater, 'is_update_available',
                     return_value=True), \
-                mock.patch.object(cli.appimage_provider,
+                mock.patch.object(appimage_provider,
                                   'update_from_url') as install:
-            code = cli._job_entrypoint('fakeapp.desktop', 'fakeapp',
+            code = _job_entrypoint('fakeapp.desktop', 'fakeapp',
                                        keep_both=False, force=False)
         # availability says "there is an update", so the guard is the
         # thing that stopped the job — and it stopped it before the
@@ -596,7 +600,7 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
         self.addCleanup(server.close)
         self._set_source(server.url('/f.appimage.zsync'))
 
-        code = cli._job_entrypoint('fakeapp.desktop', 'fakeapp',
+        code = _job_entrypoint('fakeapp.desktop', 'fakeapp',
                                    keep_both=False, force=False)
         self.assertEqual(code, 1)
         doc = jobs.read_job('fakeapp.desktop')
@@ -635,7 +639,7 @@ class AsyncJobFlowTests(InProcessCliMixin, FakeXDGTestCase):
             200, {}, _zsync_control(server, self.body))
         self.addCleanup(server.close)
 
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage.zsync')})
         return server
@@ -695,7 +699,7 @@ class AsyncJobFlowTests(InProcessCliMixin, FakeXDGTestCase):
 
         poller.start()
         try:
-            code = cli._job_entrypoint('fakeapp.desktop', 'fakeapp',
+            code = _job_entrypoint('fakeapp.desktop', 'fakeapp',
                                        keep_both=False, force=False)
         finally:
             poller.stop()
@@ -723,12 +727,23 @@ class AsyncJobFlowTests(InProcessCliMixin, FakeXDGTestCase):
         # the notification marker was dropped by the inherited core logic
         self.assertEqual(json.loads(Path(state_path).read_text()), {})
 
-        # progress advanced and the heartbeat stayed fresh during the run
-        downloading = [s for s in poller.samples if s[0] == 'downloading']
-        self.assertTrue(downloading)
-        progresses = [s[1] for s in downloading]
-        self.assertGreater(max(progresses), 0.0)
-        for _phase, _progress, heartbeat in downloading:
+        # progress advanced to completion and the heartbeat stayed fresh
+        # during the run. The hermetic fixture is small enough to download
+        # in a single chunk, so the only downloading sample may already be
+        # at the top fraction; require completion at and after the verify/
+        # replace/done boundary rather than a mid-transfer sample.
+        self.assertEqual(doc['progress'], 1.0)
+        progresses = [progress for _phase, progress, _heartbeat
+                      in poller.samples
+                      if isinstance(progress, (int, float))]
+        self.assertTrue(progresses)
+        self.assertGreaterEqual(max(progresses), 1.0)
+        late = [progress for phase, progress, _heartbeat in poller.samples
+                if phase in ('verifying', 'replacing', 'done')
+                and isinstance(progress, (int, float))]
+        self.assertTrue(late)
+        self.assertGreaterEqual(max(late), 1.0)
+        for _phase, _progress, heartbeat in poller.samples:
             self.assertGreater(heartbeat, time.time() - 30)
 
         # the pipeline's own temp dirs are gone (registry entries AND
@@ -750,7 +765,7 @@ class AsyncJobFlowTests(InProcessCliMixin, FakeXDGTestCase):
         decoy = extractor.new_temp_dir('decoy-foreign-subsystem-')
         self.addCleanup(extractor.cleanup_temp_dirs)
 
-        result = cli.run_update('fakeapp')
+        result = run_update('fakeapp')
         self.assertEqual(result.status, 'updated')
 
         # the registry still holds exactly the decoy: the pipeline's own
@@ -802,7 +817,7 @@ class AsyncDetachSubprocessTests(FakeXDGTestCase):
             200, {}, _zsync_control(server, body))
         self.addCleanup(server.close)
 
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage.zsync')})
 

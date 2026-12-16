@@ -20,7 +20,10 @@ from helpers import (FakeXDGTestCase, download_fixture, make_minimal_elf)
 
 from cli_support import InProcessCliMixin
 
-from omarchy_appimage import cli, net
+from omarchy_appimage import net
+from omarchy_appimage.commands.integrate import (_find_name_conflict,
+                                                 cmd_integrate,
+                                                 cmd_preview_integrate)
 from omarchy_appimage.provider import AppImageListElement, InstalledStatus
 
 
@@ -68,7 +71,7 @@ class LocalPreviewTests(InProcessCliMixin, OfflinePreviewMixin,
         self.forbid_network_and_execution()
 
     def _preview(self, path=None):
-        return self.run_cmd(cli.cmd_preview_integrate,
+        return self.run_cmd(cmd_preview_integrate,
                             [path or self.fixture, '--json'])
 
     def test_local_file_document(self):
@@ -136,7 +139,7 @@ class LocalPreviewTests(InProcessCliMixin, OfflinePreviewMixin,
         # best-effort update-desktop-database helper. Integrate MOVES the
         # original, so the preview below re-checks a byte-identical copy,
         # the way a user re-dropping the same file would.
-        out, err, code = self.run_cmd(cli.cmd_integrate,
+        out, err, code = self.run_cmd(cmd_integrate,
                                       [self.fixture, '--yes', '--json'])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['result'], 'integrated')
@@ -232,7 +235,7 @@ class UrlPreviewTests(InProcessCliMixin, OfflinePreviewMixin,
         self.forbid_network_and_execution()
 
     def _preview(self, url):
-        out, err, code = self.run_cmd(cli.cmd_preview_integrate,
+        out, err, code = self.run_cmd(cmd_preview_integrate,
                                       [url, '--json'])
         self.assertEqual(code, 0, err)
         return json.loads(out)
@@ -286,7 +289,7 @@ class UrlPreviewTests(InProcessCliMixin, OfflinePreviewMixin,
         self.assertTrue(doc['verification']['reduced_assurance'])
 
     def test_plain_text_url_preview(self):
-        out, err, code = self.run_cmd(cli.cmd_preview_integrate,
+        out, err, code = self.run_cmd(cmd_preview_integrate,
                                       [self.GITHUB_URL])
         self.assertEqual(code, 0, err)
         self.assertIn('github', out)
@@ -305,7 +308,7 @@ class DestinationDerivationTests(FakeXDGTestCase):
 
     def test_conflict_by_display_name(self):
         self.install_fake_app(desktop_name='fakeapp', app_name='Fake App')
-        conflict = cli._find_name_conflict(self._element('Fake App'))
+        conflict = _find_name_conflict(self._element('Fake App'))
         self.assertIsNotNone(conflict)
         self.assertTrue(conflict.file_path.startswith(self.managed_dir))
 
@@ -316,12 +319,12 @@ class DestinationDerivationTests(FakeXDGTestCase):
             desktop_name='fakeapp', app_name='Fake App (1.0)')
         with open(desktop, 'a') as f:
             f.write('X-AppImage-Name=Fake App\n')
-        self.assertIsNotNone(cli._find_name_conflict(
+        self.assertIsNotNone(_find_name_conflict(
             self._element('Fake App')))
 
     def test_no_conflict_for_a_different_app(self):
         self.install_fake_app(desktop_name='fakeapp', app_name='Fake App')
-        self.assertIsNone(cli._find_name_conflict(
+        self.assertIsNone(_find_name_conflict(
             self._element('Other App')))
 
 

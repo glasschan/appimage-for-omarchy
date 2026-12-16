@@ -29,8 +29,9 @@ from typing import Optional
 from . import elf
 from .desktop_entry import DesktopEntry
 from .icon import sanitize_icon
-from .squashfs import SquashfsReader, SquashfsError
-from .utils import get_file_hash, run_command
+from .squashfs import (SQUASHFS_MAGIC, SquashfsReader, SquashfsError,
+                       UnsupportedCompression)
+from .utils import run_command
 
 MAX_ICON_BYTES = 8 * 1024 * 1024
 
@@ -38,6 +39,16 @@ MAX_ICON_BYTES = 8 * 1024 * 1024
 # and again as a post-extraction backstop while sanitizing).
 MAX_EXTRACT_FILES = 20_000
 MAX_EXTRACT_BYTES = 512 * 1024 * 1024
+
+# Aggregate metadata-read bounds for root desktop discovery: a crafted image
+# cannot make the metadata pass decompress unbounded desktop entries.
+MAX_DESKTOP_CANDIDATES = 64
+MAX_DESKTOP_METADATA_BYTES = 2 * 1024 * 1024
+DESKTOP_FILE_MAX_BYTES = 256 * 1024
+
+# Pre-extraction listing bounds for external extractors.
+MAX_LISTING_BYTES = 16 * 1024 * 1024
+LISTING_TIMEOUT = 120
 
 # Shared total-failure verdict for _open_source.
 _CANNOT_EXTRACT = ('Could not extract the AppImage with any available '
@@ -247,7 +258,10 @@ class ExtractedAppImage:
     appimage_file: str = ''
     desktop_file: Optional[str] = None      # path of copied .desktop
     icon_file: Optional[str] = None         # path of copied icon
-    md5: str = ''
+
+
+class _QuotaExceeded(SquashfsError):
+    """An extraction quota would be exceeded."""
 
 
 def _superblock_quota(appimage_path: str, offset: int) -> tuple:
@@ -262,6 +276,31 @@ def _superblock_quota(appimage_path: str, offset: int) -> tuple:
     try:
         reader = SquashfsReader(appimage_path, offset)
         return reader.inode_count, reader.bytes_used_total
+    except UnsupportedCompression:
+        # The reader rejects an unsupported compression only AFTER parsing
+        # the superblock; read those fields directly so the external
+        # fallbacks stay reachable and quota-checked.
+        try:
+            with open(appimage_path, 'rb') as handle:
+                handle.seek(offset)
+                sb = handle.read(96)
+            if len(sb) != 96:
+                raise SquashfsError('short superblock read')
+            fields = struct.unpack('<IIIIIHHHHHHQQQQQQQQ', sb[:0x60])
+            magic, inode_count = fields[0], fields[1]
+            s_major, bytes_used = fields[9], fields[12]
+            if magic != SQUASHFS_MAGIC:
+                raise SquashfsError(
+                    f'bad squashfs magic 0x{magic:08x}')
+            if s_major != 4:
+                raise SquashfsError(
+                    f'unsupported squashfs version {s_major}')
+            return inode_count, bytes_used
+        except Exception as e:
+            raise SquashfsError(
+                'cannot preflight extraction quotas from the squashfs '
+                f'superblock ({e}); refusing to extract without bounds'
+            ) from e
     except Exception as e:
         raise SquashfsError(
             'cannot preflight extraction quotas from the squashfs '
@@ -277,12 +316,12 @@ def _enforce_quotas(files: int, total_bytes: int):
     bounded separately by per-block decompress caps and read_file's
     declared-size guards."""
     if files > MAX_EXTRACT_FILES:
-        raise SquashfsError(f'extraction quota exceeded: superblock shows '
-                            f'{files} inodes (max {MAX_EXTRACT_FILES})')
+        raise _QuotaExceeded(f'extraction quota exceeded: superblock shows '
+                             f'{files} inodes (max {MAX_EXTRACT_FILES})')
     if total_bytes > MAX_EXTRACT_BYTES:
-        raise SquashfsError(f'extraction quota exceeded: image stores '
-                            f'{total_bytes} bytes '
-                            f'(max {MAX_EXTRACT_BYTES})')
+        raise _QuotaExceeded(f'extraction quota exceeded: image stores '
+                             f'{total_bytes} bytes '
+                             f'(max {MAX_EXTRACT_BYTES})')
 
 
 def _sanitize_extracted(root: str):
@@ -339,6 +378,45 @@ def _sanitize_extracted(root: str):
                     _bust(f'(more than {MAX_EXTRACT_BYTES} bytes)')
 
 
+# `unsquashfs -ll` and `bsdtar -tvf` list one entry per line in these
+# shapes; the captured group is the uncompressed entry size.
+_UNSQUASHFS_LIST_RE = re.compile(
+    r'^[-dlbcps][rwxStTs-]{9}[.+@]?\s+\S+\s+(\d+)\s+')
+_BSDTAR_LIST_RE = re.compile(
+    r'^[-dlbcps][rwxStTs-]{9}[.+@]?\s+\S+\s+\S+\s+(\d+)\s+')
+
+
+def _parse_listing_totals(output, pattern) -> tuple:
+    if isinstance(output, bytes):
+        text = output.decode('utf-8', 'replace')
+    else:
+        text = str(output)
+    files = 0
+    total_bytes = 0
+    for line in text.splitlines():
+        match = pattern.match(line)
+        if not match:
+            continue
+        files += 1
+        total_bytes += int(match.group(1))
+        if files > MAX_EXTRACT_FILES or total_bytes > MAX_EXTRACT_BYTES:
+            _enforce_quotas(files, total_bytes)
+    return files, total_bytes
+
+
+def _check_listing_quota(command: list, pattern, stdin=None):
+    """Fail closed before external extraction when the uncompressed listing
+    exceeds the extraction quotas or cannot be bounded."""
+    result = run_command(command, timeout=LISTING_TIMEOUT, stdin=stdin,
+                         max_output_bytes=MAX_LISTING_BYTES)
+    if len(result.stdout) >= MAX_LISTING_BYTES:
+        raise _QuotaExceeded(
+            f'extraction quota exceeded: listing exceeds '
+            f'{MAX_LISTING_BYTES} bytes')
+    files, total_bytes = _parse_listing_totals(result.stdout, pattern)
+    _enforce_quotas(files, total_bytes)
+
+
 def _open_source(appimage_path: str) -> tuple:
     """Return (source, extracted_dir_or_None). Raises on total failure."""
     # Quota preflight from the superblock BEFORE anything reads the image:
@@ -365,42 +443,85 @@ def _open_source(appimage_path: str) -> tuple:
     extracted_dir = None
 
     if shutil.which('unsquashfs'):
-        extracted_dir = new_temp_dir('unsquashfs-')
         try:
-            run_command(['unsquashfs', '-no-progress', '-f',
-                         '-o', str(offset), '-d', extracted_dir,
-                         appimage_path], timeout=600)
-            _sanitize_extracted(extracted_dir)
-            return _DirSource(extracted_dir), extracted_dir
+            _check_listing_quota(
+                ['unsquashfs', '-ll', '-o', str(offset), appimage_path],
+                _UNSQUASHFS_LIST_RE)
+        except _QuotaExceeded:
+            raise
         except Exception as e:
-            logging.warning('unsquashfs failed: %s', e)
-            shutil.rmtree(extracted_dir, ignore_errors=True)
-            extracted_dir = None
+            logging.warning('unsquashfs listing failed: %s', e)
+        else:
+            extracted_dir = new_temp_dir('unsquashfs-')
+            try:
+                run_command(['unsquashfs', '-no-progress', '-f',
+                             '-o', str(offset), '-d', extracted_dir,
+                             appimage_path], timeout=600)
+                _sanitize_extracted(extracted_dir)
+                return _DirSource(extracted_dir), extracted_dir
+            except Exception as e:
+                logging.warning('unsquashfs failed: %s', e)
+                shutil.rmtree(extracted_dir, ignore_errors=True)
+                extracted_dir = None
 
     if shutil.which('bsdtar'):
-        extracted_dir = new_temp_dir('bsdtar-')
         try:
             with open(appimage_path, 'rb') as f:
                 f.seek(offset)
-                run_command(['bsdtar', '-x', '-C', extracted_dir, '-f', '-'],
-                            stdin=f, timeout=600)
-            _sanitize_extracted(extracted_dir)
-            return _DirSource(extracted_dir), extracted_dir
+                _check_listing_quota(['bsdtar', '-tvf', '-'],
+                                     _BSDTAR_LIST_RE, stdin=f)
+        except _QuotaExceeded:
+            raise
         except Exception as e:
-            logging.warning('bsdtar failed: %s', e)
-            shutil.rmtree(extracted_dir, ignore_errors=True)
-            extracted_dir = None
+            logging.warning('bsdtar listing failed: %s', e)
+        else:
+            extracted_dir = new_temp_dir('bsdtar-')
+            try:
+                with open(appimage_path, 'rb') as f:
+                    f.seek(offset)
+                    run_command(['bsdtar', '-x', '-C', extracted_dir,
+                                 '-f', '-'], stdin=f, timeout=600)
+                _sanitize_extracted(extracted_dir)
+                return _DirSource(extracted_dir), extracted_dir
+            except Exception as e:
+                logging.warning('bsdtar failed: %s', e)
+                shutil.rmtree(extracted_dir, ignore_errors=True)
+                extracted_dir = None
 
     raise SquashfsError(_CANNOT_EXTRACT)
 
 
 def _find_desktop_file(source) -> tuple:
-    """First parseable root-level *.desktop entry: (name, entry)."""
-    for name in sorted(source.root_entries()):
+    """First parseable root-level *.desktop entry: (name, entry).
+
+    Candidate count and aggregate metadata bytes are bounded; overflow
+    fails closed instead of reading an unbounded number of entries."""
+    candidates = []
+    for name in source.root_entries():
         if not name.endswith('.desktop'):
             continue
-        data = source.read('/' + name, max_size=256 * 1024)
-        if data and looks_like_desktop(data):
+        candidates.append(name)
+        if len(candidates) > MAX_DESKTOP_CANDIDATES:
+            raise SquashfsError(
+                f'desktop entry scan exceeds {MAX_DESKTOP_CANDIDATES} '
+                'candidates')
+    spent = 0
+    for name in sorted(candidates):
+        remaining = MAX_DESKTOP_METADATA_BYTES - spent
+        if remaining <= 0:
+            raise SquashfsError(
+                'desktop metadata read budget exceeded '
+                f'({MAX_DESKTOP_METADATA_BYTES} bytes)')
+        data = source.read('/' + name,
+                           max_size=min(DESKTOP_FILE_MAX_BYTES, remaining))
+        if not data:
+            continue
+        spent += len(data)
+        if spent > MAX_DESKTOP_METADATA_BYTES:
+            raise SquashfsError(
+                'desktop metadata read budget exceeded '
+                f'({MAX_DESKTOP_METADATA_BYTES} bytes)')
+        if looks_like_desktop(data):
             try:
                 entry = DesktopEntry(content=data.decode('utf-8',
                                                          errors='replace'))
@@ -533,15 +654,12 @@ def read_desktop_entry_in_place(appimage_path: str) -> tuple:
 
 
 def load_appimage_metadata(appimage_path: str) -> ExtractedAppImage:
-    """Extract .desktop + icon from an AppImage into a fresh temp folder.
-
-    The temp folder is keyed by the file's md5 like upstream."""
+    """Extract .desktop + icon from an AppImage into a fresh temp folder."""
     tmp_folder = new_temp_dir('gearlever_appimage_')
 
     result = ExtractedAppImage()
     result.extraction_folder = tmp_folder
     result.appimage_file = appimage_path
-    result.md5 = get_file_hash(appimage_path, 'md5')
 
     source, _extracted = _open_source(appimage_path)
     try:

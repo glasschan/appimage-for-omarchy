@@ -19,8 +19,12 @@ from unittest import mock
 from cli_support import InProcessCliMixin
 from helpers import (FakeXDGTestCase, FixtureHTTPServer, download_fixture)
 
-from omarchy_appimage import cli, constants, launch, net, utils
+from omarchy_appimage import constants, launch, net, utils
 from omarchy_appimage import settings as appimage_settings
+from omarchy_appimage.commands import checks
+from omarchy_appimage.commands.checks import cmd_fetch_updates, cmd_list_updates
+from omarchy_appimage.commands.envelope import appimage_provider
+from omarchy_appimage.commands.update import cmd_update
 from omarchy_appimage.ini_config import Config
 
 
@@ -42,24 +46,38 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
         appimage, _desktop, _icon = self.install_fake_app()
         server = FixtureHTTPServer(routes)
         self.addCleanup(server.close)
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage')})
         return appimage, server
 
+    def _app_with_unreachable_source(self):
+        # An app WITH an update source whose per-source check fails (None):
+        # reachability is decided per source by the sweep, not by a global
+        # connectivity preflight. A .zsync source returns None when its
+        # control file cannot be fetched.
+        appimage, _desktop, _icon = self.install_fake_app()
+        el = appimage_provider.list_installed()[0]
+        Config.set_app_update_config(
+            el, 'StaticFileUpdater',
+            {'url': 'https://example.invalid/f.appimage.zsync'})
+        return appimage
+
     def test_list_updates_offline_json_error(self):
-        self.install_fake_app()
-        with mock.patch.object(net, 'check_internet', return_value=False):
-            out, err, code = self.run_cmd(cli.cmd_list_updates, ['--json'])
+        self._app_with_unreachable_source()
+        with mock.patch.object(net, 'fetch_text',
+                               side_effect=net.NetworkError('offline')):
+            out, err, code = self.run_cmd(cmd_list_updates, ['--json'])
         self.assertEqual(code, 1)
         payload = json.loads(out)
         self.assertEqual(payload['result'], 'error')
         self.assertEqual(payload['error'], 'Internet connection not available')
 
     def test_list_updates_offline_plain(self):
-        self.install_fake_app()
-        with mock.patch.object(net, 'check_internet', return_value=False):
-            out, err, code = self.run_cmd(cli.cmd_list_updates, [])
+        self._app_with_unreachable_source()
+        with mock.patch.object(net, 'fetch_text',
+                               side_effect=net.NetworkError('offline')):
+            out, err, code = self.run_cmd(cmd_list_updates, [])
         self.assertEqual(code, 1)
         self.assertEqual(out, '')
         self.assertIn('Internet connection not available', err)
@@ -67,7 +85,7 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
     def test_list_updates_with_local_server(self):
         self._app_with_source({'/f.appimage': (200, {}, b'B' * 5000)})
         with mock.patch.object(net, 'check_internet', return_value=True):
-            out, err, code = self.run_cmd(cli.cmd_list_updates, ['--json'])
+            out, err, code = self.run_cmd(cmd_list_updates, ['--json'])
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(payload['schema_version'], 1)
@@ -80,7 +98,7 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
 
         # plain-text row format
         with mock.patch.object(net, 'check_internet', return_value=True):
-            out, err, code = self.run_cmd(cli.cmd_list_updates, [])
+            out, err, code = self.run_cmd(cmd_list_updates, [])
         self.assertEqual(code, 0)
         self.assertIn('[Update available, StaticFileUpdater]', out)
         self.assertIn('Fake App', out)
@@ -92,18 +110,19 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
             body = f.read()
         server = FixtureHTTPServer({'/f.appimage': (200, {}, body)})
         self.addCleanup(server.close)
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage')})
         with mock.patch.object(net, 'check_internet', return_value=True):
-            out, err, code = self.run_cmd(cli.cmd_list_updates, ['--json'])
+            out, err, code = self.run_cmd(cmd_list_updates, ['--json'])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['updates'], [])
 
     def test_fetch_updates_offline(self):
-        self.install_fake_app()
-        with mock.patch.object(net, 'check_internet', return_value=False):
-            out, err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+        self._app_with_unreachable_source()
+        with mock.patch.object(net, 'fetch_text',
+                               side_effect=net.NetworkError('offline')):
+            out, err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), {
             'schema_version': 1, 'updates': [],
@@ -116,8 +135,8 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
         self._app_with_source({'/f.appimage': (200, {}, b'B' * 5000)})
         sent = mock.Mock(return_value=mock.Mock(returncode=0))
         with mock.patch.object(net, 'check_internet', return_value=True), \
-                mock.patch.object(cli, 'run_command', sent):
-            out, err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+                mock.patch.object(checks, 'run_command', sent):
+            out, err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(len(payload['updates']), 1)
@@ -137,8 +156,8 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
 
         # ...so the next run sees the same update WITHOUT notifying again
         with mock.patch.object(net, 'check_internet', return_value=True), \
-                mock.patch.object(cli, 'run_command', sent) as sent2:
-            out, err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+                mock.patch.object(checks, 'run_command', sent) as sent2:
+            out, err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(json.loads(out)['notified'], False)
         self.assertEqual(sent2.call_count, 1)
         self.assertEqual(len(json.loads(out)['updates']), 1)
@@ -146,9 +165,9 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
     def test_fetch_updates_notification_failure_is_not_fatal(self):
         self._app_with_source({'/f.appimage': (200, {}, b'B' * 5000)})
         with mock.patch.object(net, 'check_internet', return_value=True), \
-                mock.patch.object(cli, 'run_command',
+                mock.patch.object(checks, 'run_command',
                                   side_effect=FileNotFoundError('notify-send')):
-            out, err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+            out, err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertEqual(payload['notified'], False)
@@ -160,10 +179,10 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
     def test_fetch_updates_nonzero_notify_exit(self):
         self._app_with_source({'/f.appimage': (200, {}, b'B' * 5000)})
         with mock.patch.object(net, 'check_internet', return_value=True), \
-                mock.patch.object(cli, 'run_command',
+                mock.patch.object(checks, 'run_command',
                                   mock.Mock(
                                       return_value=mock.Mock(returncode=1))):
-            out, err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+            out, err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(json.loads(out)['notified'], False)
 
     def test_update_reports_up_to_date_before_the_running_guard(self):
@@ -174,7 +193,7 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
             body = f.read()
         server = FixtureHTTPServer({'/f.appimage': (200, {}, body)})
         self.addCleanup(server.close)
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage')})
 
@@ -186,7 +205,7 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
 
         with mock.patch.object(utils, 'PROC_MOUNTS_PATH', mounts):
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['fakeapp', '--yes', '--json'])
+                cmd_update, ['fakeapp', '--yes', '--json'])
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         # ticket #28(A): the availability decision comes before the
@@ -200,7 +219,7 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
         # availability check (same bytes served -> up-to-date, exit 0)
         with mock.patch.object(utils, 'PROC_MOUNTS_PATH', mounts):
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['fakeapp', '--yes', '--json', '--force'])
+                cmd_update, ['fakeapp', '--yes', '--json', '--force'])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['result'], 'up-to-date')
 
@@ -208,14 +227,14 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
         self.install_fake_app()
         # in-process the error DOCUMENT is printed by main(), so here we
         # only see the OperationError message on stderr
-        out, err, code = self.run_cmd(cli.cmd_update,
+        out, err, code = self.run_cmd(cmd_update,
                                       ['fakeapp', '--yes', '--json'])
         self.assertEqual(code, 1)
         self.assertIn('--set-update-source', err)
 
     def test_update_requires_yes_with_json(self):
         self.install_fake_app()
-        out, err, code = self.run_cmd(cli.cmd_update,
+        out, err, code = self.run_cmd(cmd_update,
                                       ['fakeapp', '--json'])
         self.assertEqual(code, 2)
         self.assertEqual(json.loads(out)['result'], 'error')

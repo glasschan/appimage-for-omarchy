@@ -325,10 +325,7 @@ def _running_app_prompt(json_output: bool, assume_yes: bool):
     (that is why it requires --yes), --yes means "skip any interactive
     question", and without a TTY the path returns the skipped-running
     result, whose message names --kill-running."""
-    # `_stdin_is_tty` is resolved through the cli facade at CALL time: it
-    # is the tests' patch seam, and the facade re-export must stay the
-    # name the production guard consults.
-    from .. import cli
-    if json_output or assume_yes or not cli._stdin_is_tty():
+    if json_output or assume_yes or not _stdin_is_tty():
         return None
+
     return _ask_close_running

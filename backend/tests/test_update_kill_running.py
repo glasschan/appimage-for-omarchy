@@ -1,5 +1,5 @@
 # test_update_kill_running.py — ticket #26: --kill-running, its TTY consent
-# question and the pre-replace re-check (cli.run_update + the job document).
+# question and the pre-replace re-check (run_update + the job document).
 #
 # Test suite written for this plugin. Every process in here is a fake: the
 # CLI-level tests swap procs._PROBE for test_procs.FakeProbe, so not one
@@ -18,8 +18,19 @@ from unittest import mock
 
 from helpers import FakeXDGTestCase, FixtureHTTPServer
 
-from omarchy_appimage import cli, jobs, procs, utils
+from omarchy_appimage import jobs, procs, utils
+from omarchy_appimage.commands import (envelope as envelope_commands,
+                                       jobs as jobs_commands,
+                                       update as update_commands)
+from omarchy_appimage.commands.envelope import (OperationError, UsageError,
+                                                appimage_provider)
+from omarchy_appimage.commands.jobs import (_cmd_update_async,
+                                           _finish_job_document,
+                                           _job_entrypoint)
+from omarchy_appimage.commands.update import UpdateResult, cmd_update, run_update
 from omarchy_appimage.ini_config import Config
+from omarchy_appimage.provider import InternalError
+from omarchy_appimage.updaters import UpdateManagerChecker
 from test_procs import FakeProbe
 
 MOUNT = '/tmp/.mount_fakeXq8zW'
@@ -85,15 +96,15 @@ class RunUpdateKillTests(_RunningAppTestCase):
                                   self._signals_sent(self.probe)})
         return mock.Mock(version='v2.0', size=11)
 
-    def _run(self, running=True, **kwargs) -> cli.UpdateResult:
-        with mock.patch.object(cli.UpdateManagerChecker,
+    def _run(self, running=True, **kwargs) -> UpdateResult:
+        with mock.patch.object(UpdateManagerChecker,
                                'check_url_for_app',
                                return_value=self.manager), \
-                mock.patch.object(cli.appimage_provider, 'is_app_running',
+                mock.patch.object(appimage_provider, 'is_app_running',
                                   return_value=running), \
-                mock.patch.object(cli.appimage_provider, 'update_from_url',
+                mock.patch.object(appimage_provider, 'update_from_url',
                                   self._install):
-            return cli.run_update('fakeapp', probe=self.probe, **kwargs)
+            return run_update('fakeapp', probe=self.probe, **kwargs)
 
     def test_nothing_signalled_without_kill_running_grant(self):
         result = self._run()
@@ -210,7 +221,7 @@ class RunUpdateKillTests(_RunningAppTestCase):
         # the refusal needs no knowledge of the update, so a failing
         # availability check must not turn it into a network error
         self.manager.is_update_available.side_effect = \
-            cli.OperationError('could not reach the release feed')
+            OperationError('could not reach the release feed')
         result = self._run()
         self.assertEqual(result.status, 'skipped-running')
         self.assertEqual(self.probe.sent, [])
@@ -220,8 +231,8 @@ class RunUpdateKillTests(_RunningAppTestCase):
         # with a grant (or a question to ask) the check is load-bearing:
         # the error must not be swallowed into a silent skip
         self.manager.is_update_available.side_effect = \
-            cli.OperationError('could not reach the release feed')
-        with self.assertRaises(cli.OperationError):
+            OperationError('could not reach the release feed')
+        with self.assertRaises(OperationError):
             self._run(kill_running=True)
         self.assertEqual(self.probe.sent, [])
         self.assertEqual(self.installs, [])
@@ -244,7 +255,7 @@ class RunUpdateKillTests(_RunningAppTestCase):
         # job: the replace would swap the file under a live process while
         # the banner claims it was closed
         self.probe = self._probe(unpermitted={PARENT_PID, CHILD_PID})
-        with self.assertRaises(cli.OperationError) as ctx:
+        with self.assertRaises(OperationError) as ctx:
             self._run(kill_running=True)
         message = str(ctx.exception)
         self.assertIn(str(PARENT_PID), message)
@@ -265,7 +276,7 @@ class RunUpdateKillTests(_RunningAppTestCase):
             return mock.Mock(version='v2.0', size=11)
 
         self._install = install
-        with self.assertRaises(cli.OperationError) as ctx:
+        with self.assertRaises(OperationError) as ctx:
             self._run(kill_running=True)
         message = str(ctx.exception)
         self.assertIn(str(LATE_PID), message)
@@ -324,9 +335,9 @@ class JobDocumentForceQuitTests(FakeXDGTestCase):
     def _finish(self, desktop_id, force_quit):
         writer = jobs.JobWriter(desktop_id, pid=4242)
         el = mock.Mock(version='v2.0', file_path='/x/fakeapp.appimage')
-        result = cli.UpdateResult('updated', el=el, message='updated',
+        result = UpdateResult('updated', el=el, message='updated',
                                   downloaded_bytes=12, force_quit=force_quit)
-        code = cli._finish_job_document(writer, result)
+        code = _finish_job_document(writer, result)
         self.assertEqual(code, 0)
         return jobs.read_job(desktop_id)
 
@@ -353,9 +364,9 @@ class JobDocumentForceQuitTests(FakeXDGTestCase):
         # closed to apply an update that did not exist
         writer = jobs.JobWriter('fifthapp.desktop', pid=4242)
         el = mock.Mock(version='v1.0', file_path='/x/fakeapp.appimage')
-        result = cli.UpdateResult('up-to-date', el=el, message='up to date',
+        result = UpdateResult('up-to-date', el=el, message='up to date',
                                   force_quit={'count': 2, 'sigkill': False})
-        self.assertEqual(cli._finish_job_document(writer, result), 0)
+        self.assertEqual(_finish_job_document(writer, result), 0)
         doc = jobs.read_job('fifthapp.desktop')
         self.assertEqual(doc['status'], 'up-to-date')
         self.assertNotIn('force_quit', doc)
@@ -378,20 +389,20 @@ class AsyncGrantTests(_RunningAppTestCase):
     the grandchild, and the grandchild hands it to run_update."""
 
     def test_job_entrypoint_carries_the_kill_running_grant(self):
-        result = cli.UpdateResult('up-to-date', el=mock.Mock(file_path='/x'))
-        with mock.patch.object(cli, 'run_update',
+        result = UpdateResult('up-to-date', el=mock.Mock(file_path='/x'))
+        with mock.patch.object(update_commands, 'run_update',
                                return_value=result) as run:
-            code = cli._job_entrypoint('fakeapp.desktop', 'fakeapp',
+            code = _job_entrypoint('fakeapp.desktop', 'fakeapp',
                                        keep_both=False, force=False,
                                        kill_running=True)
         self.assertEqual(code, 0)
         self.assertTrue(run.call_args.kwargs['kill_running'])
 
     def test_job_entrypoint_defaults_to_no_grant(self):
-        result = cli.UpdateResult('up-to-date', el=mock.Mock(file_path='/x'))
-        with mock.patch.object(cli, 'run_update',
+        result = UpdateResult('up-to-date', el=mock.Mock(file_path='/x'))
+        with mock.patch.object(update_commands, 'run_update',
                                return_value=result) as run:
-            cli._job_entrypoint('fakeapp.desktop', 'fakeapp',
+            _job_entrypoint('fakeapp.desktop', 'fakeapp',
                                 keep_both=False, force=False)
         self.assertFalse(run.call_args.kwargs['kill_running'])
 
@@ -404,9 +415,9 @@ class AsyncGrantTests(_RunningAppTestCase):
                             kill_running=kill_running)
             return 4242, '/tmp/job.json', '/tmp/job.log'
 
-        with mock.patch.object(cli, '_spawn_update_job', side_effect=spawn), \
+        with mock.patch.object(jobs_commands, '_spawn_update_job', side_effect=spawn), \
                 redirect_stdout(io.StringIO()):
-            code = cli._cmd_update_async('fakeapp', keep_both=False,
+            code = _cmd_update_async('fakeapp', keep_both=False,
                                          force=False, kill_running=True,
                                          json_output=True)
         self.assertEqual(code, 0)
@@ -415,24 +426,24 @@ class AsyncGrantTests(_RunningAppTestCase):
 
     def test_cmd_update_parses_the_flag(self):
         captured = {}
-        with mock.patch.object(cli, '_cmd_update_async',
+        with mock.patch.object(update_commands, '_cmd_update_async',
                                side_effect=lambda target, keep_both, force,
                                kill_running, json_output, assume_yes=False:
                                captured.update(kill_running=kill_running,
                                                assume_yes=assume_yes)
                                or 0):
-            code = cli.cmd_update(['fakeapp', '--async', '--json', '--yes',
+            code = cmd_update(['fakeapp', '--async', '--json', '--yes',
                                    '--kill-running'])
         self.assertEqual(code, 0)
         self.assertTrue(captured['kill_running'])
 
     def test_cmd_update_hands_yes_down_to_the_async_branch(self):
         captured = {}
-        with mock.patch.object(cli, '_cmd_update_async',
+        with mock.patch.object(update_commands, '_cmd_update_async',
                                side_effect=lambda target, keep_both, force,
                                kill_running, json_output, assume_yes=False:
                                captured.update(assume_yes=assume_yes) or 0):
-            cli.cmd_update(['fakeapp', '--async', '--yes'])
+            cmd_update(['fakeapp', '--async', '--yes'])
         self.assertTrue(captured['assume_yes'])
 
     # -------------------------------------------------- finding D / G6
@@ -454,13 +465,13 @@ class AsyncGrantTests(_RunningAppTestCase):
         captured, spawn = self._spy()
         asks = mock.Mock(return_value=answer)
         out = io.StringIO()
-        with mock.patch.object(cli, '_spawn_update_job', side_effect=spawn), \
-                mock.patch.object(cli, '_stdin_is_tty', return_value=tty), \
-                mock.patch.object(cli.appimage_provider, 'is_app_running',
+        with mock.patch.object(jobs_commands, '_spawn_update_job', side_effect=spawn), \
+                mock.patch.object(envelope_commands, '_stdin_is_tty', return_value=tty), \
+                mock.patch.object(appimage_provider, 'is_app_running',
                                   return_value=running), \
                 mock.patch('builtins.input', asks), \
                 redirect_stdout(out):
-            code = cli._cmd_update_async('fakeapp', keep_both=keep_both,
+            code = _cmd_update_async('fakeapp', keep_both=keep_both,
                                          force=False, json_output=json_output,
                                          assume_yes=assume_yes)
         return code, captured, asks, out.getvalue()
@@ -510,13 +521,13 @@ class AsyncGrantTests(_RunningAppTestCase):
     def test_async_with_the_flag_never_asks(self):
         captured, spawn = self._spy()
         asks = mock.Mock(return_value=AssertionError)
-        with mock.patch.object(cli, '_spawn_update_job', side_effect=spawn), \
-                mock.patch.object(cli, '_stdin_is_tty', return_value=True), \
-                mock.patch.object(cli.appimage_provider, 'is_app_running',
+        with mock.patch.object(jobs_commands, '_spawn_update_job', side_effect=spawn), \
+                mock.patch.object(envelope_commands, '_stdin_is_tty', return_value=True), \
+                mock.patch.object(appimage_provider, 'is_app_running',
                                   return_value=True), \
                 mock.patch('builtins.input', asks), \
                 redirect_stdout(io.StringIO()):
-            code = cli._cmd_update_async('fakeapp', keep_both=False,
+            code = _cmd_update_async('fakeapp', keep_both=False,
                                          force=False, kill_running=True,
                                          json_output=False)
         self.assertEqual(code, 0)
@@ -548,13 +559,13 @@ class ErrorDocumentForceQuitTests(_RunningAppTestCase):
         self.probe = self._probe(parents=running, children=running,
                                  reactions=reactions)
         with mock.patch.object(procs, '_PROBE', self.probe), \
-                mock.patch.object(cli.UpdateManagerChecker,
+                mock.patch.object(UpdateManagerChecker,
                                   'check_url_for_app',
                                   return_value=self.manager), \
-                mock.patch.object(cli.appimage_provider, 'update_from_url',
-                                  side_effect=cli.OperationError(
+                mock.patch.object(appimage_provider, 'update_from_url',
+                                  side_effect=OperationError(
                                       'the download failed')):
-            code = cli._job_entrypoint('fakeapp.desktop', 'fakeapp',
+            code = _job_entrypoint('fakeapp.desktop', 'fakeapp',
                                       keep_both=False, force=False,
                                       kill_running=kill_running)
         return code, jobs.read_job('fakeapp.desktop')
@@ -595,10 +606,10 @@ class RunningGuardCliTests(_RunningAppTestCase):
         with redirect_stdout(out), redirect_stderr(err):
             try:
                 code = func(args)
-            except cli.UsageError as e:
+            except UsageError as e:
                 err.write(f'Error: {e}\n')
                 code = 2
-            except (cli.OperationError, cli.InternalError) as e:
+            except (OperationError, InternalError) as e:
                 err.write(f'Error: {e}\n')
                 code = 1
         return out.getvalue(), err.getvalue(), code
@@ -609,7 +620,7 @@ class RunningGuardCliTests(_RunningAppTestCase):
             body = f.read()
         server = FixtureHTTPServer({'/f.appimage': (200, {}, body)})
         self.addCleanup(server.close)
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage')})
         self.mounts = os.path.join(self.sandbox, 'mounts')
@@ -630,9 +641,9 @@ class RunningGuardCliTests(_RunningAppTestCase):
         manager.name = 'StaticFileUpdater'      # `name=` would christen it
         manager.is_update_available.return_value = True
         for target, kwargs in (
-                ((cli.UpdateManagerChecker, 'check_url_for_app'),
+                ((UpdateManagerChecker, 'check_url_for_app'),
                  {'return_value': manager}),
-                ((cli.appimage_provider, 'update_from_url'),
+                ((appimage_provider, 'update_from_url'),
                  {'side_effect': self._install})):
             patcher = mock.patch.object(*target, **kwargs)
             patcher.start()
@@ -651,10 +662,10 @@ class RunningGuardCliTests(_RunningAppTestCase):
                          desktop_file_path='/tmp/fakeapp.desktop')
 
     def _run(self, args, tty, answer=None, runner=None):
-        runner = runner or (lambda: self.run_cmd(cli.cmd_update, args))
+        runner = runner or (lambda: self.run_cmd(cmd_update, args))
         asks = mock.Mock(return_value=answer)
         with mock.patch.object(utils, 'PROC_MOUNTS_PATH', self.mounts), \
-                mock.patch.object(cli, '_stdin_is_tty', return_value=tty), \
+                mock.patch.object(envelope_commands, '_stdin_is_tty', return_value=tty), \
                 mock.patch('builtins.input', asks):
             out, err, code = runner()
         return out, err, code, asks
@@ -693,9 +704,9 @@ class RunningGuardCliTests(_RunningAppTestCase):
     def test_eof_on_the_question_declines(self):
         asks = mock.Mock(side_effect=EOFError)
         with mock.patch.object(utils, 'PROC_MOUNTS_PATH', self.mounts), \
-                mock.patch.object(cli, '_stdin_is_tty', return_value=True), \
+                mock.patch.object(envelope_commands, '_stdin_is_tty', return_value=True), \
                 mock.patch('builtins.input', asks):
-            out, _err, code = self.run_cmd(cli.cmd_update, ['fakeapp'])
+            out, _err, code = self.run_cmd(cmd_update, ['fakeapp'])
         self.assertEqual(code, 0)
         self.assertIn('--kill-running', out)
         self.assertEqual(self.probe.sent, [])
@@ -739,9 +750,9 @@ class RunningGuardCliTests(_RunningAppTestCase):
         # `skipped-running`, exactly like a plain "no"
         asks = mock.Mock(side_effect=KeyboardInterrupt)
         with mock.patch.object(utils, 'PROC_MOUNTS_PATH', self.mounts), \
-                mock.patch.object(cli, '_stdin_is_tty', return_value=True), \
+                mock.patch.object(envelope_commands, '_stdin_is_tty', return_value=True), \
                 mock.patch('builtins.input', asks):
-            out, _err, code = self.run_cmd(cli.cmd_update, ['fakeapp'])
+            out, _err, code = self.run_cmd(cmd_update, ['fakeapp'])
         self.assertEqual(code, 0)
         self.assertIn('--kill-running', out)
         self.assertEqual(self.probe.sent, [])

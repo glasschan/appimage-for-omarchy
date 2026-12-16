@@ -19,7 +19,7 @@ import sys
 import tempfile
 from urllib.parse import quote, unquote, urlsplit
 
-from .. import constants, janitor, settings, updaters
+from .. import constants, janitor, procs, settings, updaters
 from ..extractor import read_desktop_entry_in_place
 from ..provider import (AppImageListElement, AppImageUpdateLogic,
                         InstalledStatus)
@@ -29,19 +29,22 @@ from .envelope import (EXIT_OK, EXIT_USAGE, OperationError, UsageError,
                        _reject_unknown_options, _remove_flag_value,
                        appimage_provider)
 from .urls import (_as_url, _auto_set_source, _classify_integrate_url,
-                   _glob_for_version, _is_url, _lookup_release_asset,
-                   _update_source_chosen)
+                   _clean_version_tag, _glob_for_version, _is_url,
+                   _lookup_release_asset, _update_source_chosen)
 
 
 def _get_file_from_args(args) -> str:
-    for a in args:
-        if a.startswith('-'):
-            continue
-        if os.path.exists(a) and os.path.isfile(a) \
-                and appimage_provider.can_install_file(a):
-            return a
-
-    raise OperationError('please specify a valid AppImage file')
+    targets = [a for a in args if not a.startswith('-')]
+    if len(targets) > 1:
+        raise UsageError(f'unexpected argument: {targets[1]!r}')
+    if not targets:
+        raise OperationError('please specify a valid AppImage file')
+    target = targets[0]
+    if not (os.path.exists(target) and os.path.isfile(target)
+            and appimage_provider.can_install_file(target)):
+        raise OperationError(
+            f'please specify a valid AppImage file: {target!r}')
+    return target
 
 
 # Progress documents fire on percent changes of the declared
@@ -119,18 +122,19 @@ def _fetch_integrate_artifact_through_source(kind: str, info: dict,
     if kind in ('gitlab', 'codeberg', 'forgejo'):
         asset = _lookup_release_asset(kind, info)
         if asset is None:
-            logging.warning('%s: no release metadata for %s; installing the '
-                            'pasted URL as a static source', kind, raw_url)
-            return (updaters.download_plain(raw_url, dest_dir, policy,
-                                            is_appimage=magic,
-                                            byte_cb=byte_cb), 'static',
-                    {'url': raw_url})
+            # a known release provider is never downgraded to a
+            # reduced-assurance static download: no release metadata means
+            # no verified match, so fail closed
+            raise OperationError(
+                f'{kind}: could not resolve release metadata for '
+                f'{raw_url}; refusing to install without a verified '
+                'release asset')
         dest = updaters.download_plain(asset['url'], dest_dir, policy,
                                        asset['size'], magic,
                                        byte_cb=byte_cb)
         info = dict(info,
                     pattern=_glob_for_version(info['filename'], asset['tag']),
-                    version=asset['tag'] or '')
+                    version=_clean_version_tag(asset['tag']))
         return dest, kind, info
     # case 6: a plain URL
     return (updaters.download_plain(raw_url, dest_dir, policy,
@@ -171,7 +175,11 @@ def cmd_integrate(args: list) -> int:
 
     positional = _remove_flag_value(
         args, ['--json', '--yes', '-y', '--replace'])
-    target_arg = positional[0] if positional else None
+    if not positional:
+        raise UsageError('missing argument: --integrate <path|url>')
+    if len(positional) > 1:
+        raise UsageError(f'unexpected argument: {positional[1]!r}')
+    target_arg = positional[0]
 
     url_kind = None
     url_info = None
@@ -182,7 +190,10 @@ def cmd_integrate(args: list) -> int:
                                                                 or '')) \
         else None
     if _is_url(target_arg or ''):
-        url_kind, url_info = _classify_integrate_url(target_arg)
+        try:
+            url_kind, url_info = _classify_integrate_url(target_arg)
+        except ValueError as e:
+            raise OperationError(f'{target_arg}: {e}') from e
         tmp_cleanup = tempfile.mkdtemp(prefix=janitor.INTEGRATE_TEMP_PREFIX)
 
     try:
@@ -201,6 +212,8 @@ def cmd_integrate(args: list) -> int:
             except Exception:
                 progress = None
 
+        release_version = _clean_version_tag(
+            (url_info or {}).get('version', '')) if url_kind else ''
         list_element = appimage_provider.create_list_element_from_file(file_path)
         if appimage_provider.is_installed(list_element):
             # already integrated: nothing is installed. When the URL names a
@@ -209,7 +222,7 @@ def cmd_integrate(args: list) -> int:
             # the same URL is otherwise a dead end for an install made
             # before the plugin knew how to fill it in.
             if url_kind and appimage_provider.apply_version_to_installed(
-                    list_element, (url_info or {}).get('version', '')):
+                    list_element, release_version):
                 logging.info('recorded release version %s on the installed '
                              '%s', list_element.version,
                              list_element.file_path)
@@ -218,7 +231,8 @@ def cmd_integrate(args: list) -> int:
                 _print_json({
                     'schema_version': constants.JSON_SCHEMA_VERSION,
                     'result': 'already-integrated',
-                    'app': _make_app_json(list_element),
+                    'app': _make_app_json(list_element,
+                                          probe=procs._cached_probe()),
                 })
             else:
                 print(message)
@@ -234,7 +248,7 @@ def cmd_integrate(args: list) -> int:
         # X-AppImage-Version and in the desktop Name suffix.
         if url_kind:
             appimage_provider.apply_release_version(
-                list_element, (url_info or {}).get('version', ''))
+                list_element, release_version)
 
         already_installed = _find_name_conflict(list_element)
 
@@ -282,7 +296,8 @@ def cmd_integrate(args: list) -> int:
                 'schema_version': constants.JSON_SCHEMA_VERSION,
                 'result': 'integrated',
                 'message': message,
-                'app': _make_app_json(list_element),
+                'app': _make_app_json(list_element,
+                                      probe=procs._cached_probe()),
             })
         else:
             print(message)
@@ -384,7 +399,10 @@ def cmd_preview_integrate(args: list) -> int:
         if parts.scheme != 'https':
             raise OperationError(
                 f'{target}: only https:// URLs are allowed')
-        kind, _info = _classify_integrate_url(target)
+        try:
+            kind, _info = _classify_integrate_url(target)
+        except ValueError as e:
+            raise OperationError(f'{target}: {e}') from e
         document = {
             'schema_version': constants.JSON_SCHEMA_VERSION,
             'result': 'preview',

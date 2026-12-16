@@ -1,18 +1,27 @@
 # CI for "AppImage for Omarchy".
 #
-# Lean by design (PRD §2): five quick jobs on stock runners — no Omarchy,
-# no Quickshell. They cover exactly what the project itself accepts:
-#   backend          — the stdlib-only unittest suite (Python 3.14,
-#                      matches the dev machine; ResourceWarnings are errors;
-#                      includes test_security_coverage, the gate-4 manifest
-#                      that keeps every reviewer finding regression-tested)
+# Support floor: Python 3.11 (stdlib only). The backend matrix covers
+# 3.11, 3.12, 3.13 and 3.14; below 3.14 the zstd CLI fallback is installed
+# and exercised. Releases test/build on 3.14.
+#
+# Lean by design (PRD §2): quick jobs on stock runners — no Omarchy or
+# Quickshell preinstalled. They cover exactly what the project accepts:
+#   backend          — the stdlib-only unittest suite (Python 3.11–3.14,
+#                      ResourceWarnings are errors; includes
+#                      test_security_coverage, the gate-4 manifest)
 #   frontend-js      — lib/*.js parser harness on Node
-#   plugin-manifest  — manifest/repo hygiene + the PRD §2 < 1MB size budget
+#   lint-syntax      — python compileall, node --check on lib/*.js, ruff
+#                      (ruff config is dev-only in pyproject.toml)
+#   plugin-manifest  — manifest/repo hygiene, GPL headers and the PRD §2
+#                      < 1MB runtime size budget via the shared
+#                      scripts/ci/manifest-check.py (also run by release.yml)
 #   security-gates   — gate 1 (backend invariant greps, the shared
 #                      scripts/ci/security-gates.sh)
-#   qml-gates        — local QML component property gate
-#                      (scripts/ci/qml-property-gate.sh); the runtime
-#                      compile check needs Quickshell and runs locally
+#   qml-gates        — local QML component property + id.member gate
+#                      (scripts/ci/qml-property-gate.sh)
+#   qml-compile      — real Quickshell compile of every QML entry point in
+#                      a pinned Arch container using the offscreen Qt
+#                      platform; skips fail the job (no silent skip)
 name: CI
 
 on:
@@ -20,16 +29,31 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   backend:
-    name: Backend tests (python 3.14, stdlib only)
+    name: Backend tests (python ${{ matrix.python-version }}, stdlib only)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: ${{ matrix.python-version }}
+
+      - name: Ensure zstd CLI (Python < 3.14 compression fallback)
+        if: matrix.python-version != '3.14'
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
 
       - name: Unit tests (ResourceWarnings as errors)
         # Includes backend/tests/test_security_coverage.py — gate 4, the
@@ -49,112 +73,37 @@ jobs:
       - name: lib/*.js parse harness
         run: node tests-js/parse-harness.mjs
 
+  lint-syntax:
+    name: Python & JS syntax/lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+
+      - name: Install ruff (dev-only linter, not a runtime dependency)
+        run: python3 -m pip install --disable-pip-version-check ruff
+
+      - name: Python compile, JS syntax and ruff lint
+        run: bash scripts/ci/syntax-check.sh
+
   plugin-manifest:
-    name: Manifest, hygiene & size budget
+    name: Manifest, hygiene, GPL & size budget
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Manifest and repo hygiene
-        run: |
-          python3 - <<'EOF'
-          import json, os, subprocess, sys
-
-          errors = []
-
-          # manifest.json is valid JSON and carries the required keys.
-          with open('manifest.json', encoding='utf-8') as f:
-              manifest = json.load(f)
-          for key in ('schemaVersion', 'id', 'name', 'version', 'kinds', 'entryPoints'):
-              if key not in manifest:
-                  errors.append(f'manifest.json: missing required key {key!r}')
-
-          # Every entryPoint is an existing relative path with exact filename case.
-          for role, rel in manifest.get('entryPoints', {}).items():
-              if os.path.isabs(rel) or '..' in rel.split('/'):
-                  errors.append(f'entryPoints.{role}: {rel!r} must be a relative path inside the repo')
-                  continue
-              if not os.path.isfile(rel):
-                  errors.append(f'entryPoints.{role}: {rel!r} does not exist')
-                  continue
-              parent, base = os.path.split(rel)
-              if base not in os.listdir(parent or '.'):
-                  errors.append(f'entryPoints.{role}: {rel!r} filename case does not match the file on disk')
-
-          # Plugin id: exact and not in the reserved omarchy.* namespace.
-          plugin_id = manifest.get('id', '')
-          if plugin_id != 'io.github.glasschan.appimage':
-              errors.append(f'manifest id: expected io.github.glasschan.appimage, got {plugin_id!r}')
-          if plugin_id.startswith('omarchy.'):
-              errors.append(f'manifest id: {plugin_id!r} must not use the reserved omarchy.* prefix')
-
-          # No symlinks anywhere in the checkout.
-          for root, dirs, files in os.walk('.'):
-              dirs[:] = [d for d in dirs if d != '.git']
-              for name in list(dirs) + files:
-                  path = os.path.join(root, name)
-                  if os.path.islink(path):
-                      errors.append(f'symlink in repo: {path}')
-
-          # No bytecode or __pycache__ tracked.
-          tracked = subprocess.run(
-              ['git', 'ls-files'], capture_output=True, text=True, check=True
-          ).stdout.splitlines()
-          for path in tracked:
-              if '__pycache__' in path.split('/') or path.endswith('.pyc'):
-                  errors.append(f'bytecode tracked in git: {path}')
-
-          # Every backend .py carries the GPL-3.0 attribution header.
-          for root, dirs, files in os.walk('backend'):
-              dirs[:] = [d for d in dirs if d != '__pycache__']
-              for name in files:
-                  if not name.endswith('.py'):
-                      continue
-                  path = os.path.join(root, name)
-                  with open(path, encoding='utf-8') as f:
-                      head = f.read(512)
-                  if 'GPL-3.0' not in head:
-                      errors.append(f'{path}: missing GPL-3.0 attribution header')
-
-          # License files are present.
-          for path in ('LICENSE', 'icons/LICENSE-TABLER.md'):
-              if not os.path.isfile(path):
-                  errors.append(f'missing required file: {path}')
-
-          if errors:
-              print('\n'.join(f'- {e}' for e in errors))
-              sys.exit(1)
-          print('manifest and hygiene checks passed')
-          EOF
+        run: python3 scripts/ci/manifest-check.py manifest
 
       - name: Runtime size budget (< 1MB, PRD §2)
-        run: |
-          python3 - <<'EOF'
-          import os, sys
-
-          # Runtime whitelist — the plugin's entire shipped file set
-          # (manifest, root QML, README/LICENSE, lib/, icons/, backend).
-          paths = ['manifest.json', 'README.md', 'LICENSE', 'backend/main.py']
-          paths += [n for n in os.listdir('.') if n.endswith('.qml') and os.path.isfile(n)]
-          for d in ('lib', 'icons', 'backend/omarchy_appimage'):
-              for root, dirs, files in os.walk(d):
-                  dirs[:] = [x for x in dirs if x != '__pycache__']
-                  paths += [os.path.join(root, f) for f in files]
-
-          total = 0
-          for p in paths:
-              if not os.path.isfile(p):
-                  print(f'whitelist entry missing from checkout: {p}')
-                  sys.exit(1)
-              total += os.path.getsize(p)
-
-          budget = 1024 * 1024
-          print(f'runtime size: {total} bytes ({total / 1024:.0f} KiB), budget: {budget} bytes')
-          if total >= budget:
-              print('SIZE BUDGET EXCEEDED (PRD §2: plugin body < 1MB)')
-              sys.exit(1)
-          print('size budget OK')
-          EOF
+        run: python3 scripts/ci/manifest-check.py size
 
   security-gates:
     name: Security gates (backend invariants)
@@ -176,12 +125,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Every property the plugin assigns to one of its own QML components
-      # must exist on that component: a QML assignment to a missing property
-      # is a COMPILE error, and the omarchy shell swallows the resulting load
-      # error, so the panel just never opens. This gate is the static half;
-      # scripts/ci/qml-compile-check.sh is the runtime half (needs
-      # quickshell, so it runs on the maintainer's machine, not here).
-      - name: Local QML component property gate
+      # Every property assigned to one of our own QML components must exist
+      # on that component, and every id.member read/write/call inside a
+      # local component must reference a declared member. A missing property
+      # is a COMPILE error and the omarchy shell swallows the load error, so
+      # the panel just never opens. The runtime half is qml-compile below.
+      - name: Local QML component property and id.member gate
         run: bash scripts/ci/qml-property-gate.sh
 
+  qml-compile:
+    name: QML compile check (Quickshell, headless)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Quickshell is unavailable on stock ubuntu runners, so compile all
+      # entry points in a pinned Arch container with pinned Omarchy shell
+      # modules. qml-compile-check.sh runs with QML_COMPILE_REQUIRE=1, so a
+      # missing engine/display is a failure, never a silent skip.
+      - name: Compile every QML entry point in pinned Arch container
+        run: bash scripts/ci/qml-compile-container.sh

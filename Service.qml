@@ -22,25 +22,21 @@ Item {
   // Injected by the shell's service loader.
   property var shell: null
   property var manifest: null
-  property string omarchyPath: Quickshell.env("OMARCHY_PATH")
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string moduleName: manifest && manifest.id
     ? String(manifest.id) : "io.github.glasschan.appimage"
 
-  // argv for the backend CLI: the service loads before any panel, so it
-  // falls back to the canonical install location like BarWidget.qml does.
-  readonly property var backendCommand: {
-    var configured = Model.state.backendCommand
-    if (configured && configured.length > 0) return configured
-    var sourceDir = manifest && manifest.__sourceDir ? String(manifest.__sourceDir) : ""
-    if (sourceDir !== "") return ["python3", sourceDir + "/backend/main.py"]
-    return ["python3", homeDir + "/.config/omarchy/plugins/" + moduleName + "/backend/main.py"]
-  }
+  // argv for the backend CLI: shared precedence policy in Model.js so the
+  // panel, bar and service can never disagree.
+  readonly property var backendCommand: Model.backendCommandFor(
+    manifest, moduleName, homeDir, Model.state.backendCommand)
 
   // Update sweeps download release metadata; give them the same room the
   // panel's check gets.
   readonly property int fetchTimeoutMs: 120000
+  // Startup repair is bounded like a fetch; failure is silent.
+  readonly property int repairTimeoutMs: 60000
   // Floor for any scheduled delay: 0 minutes means "check soon", not "spawn
   // python during shell startup".
   readonly property int minScheduleMs: 60000
@@ -51,6 +47,7 @@ Item {
   property var fetchCtx: null
   property var settingsCtx: null
   property var listCtx: null
+  property var repairCtx: null
 
   // False until the first --settings answer lands; guards the revision
   // subscription so the startup write doesn't double-schedule.
@@ -65,11 +62,17 @@ Item {
   property var notifyCtx: null
   property var notifyQueue: []
   property var jobSurfaced: ({})
+  // Durable "Update all" pump (Model.state.updateAllQueue): true only while
+  // this service is shifting an id out of the queue (guards re-entrant
+  // changed() notifications during the shift).
+  property var updateAllSpawnCtx: null
+  property bool updateAllPumping: false
   readonly property string jobsDir:
     (Quickshell.env("XDG_STATE_HOME") || homeDir + "/.local/state")
     + "/" + moduleName + "/jobs"
 
   function syncFromModel() {
+    pumpUpdateAllQueue()
     var revision = Model.state.settingsRevision
     if (revision === root.seenSettingsRevision) return
     root.seenSettingsRevision = revision
@@ -129,6 +132,20 @@ Item {
     settingsCtx = ctx && ctx.active ? ctx : null
   }
 
+  // One-shot startup repair: clobbered desktop entries and entries left
+  // pointing at a moved plugin directory are re-pointed once per shell
+  // start. Never called from the check/list loops; failures stay quiet.
+  function repairEntries() {
+    if (repairCtx || backendCommand.length === 0) return
+    var ctx = Backend.run(repairProc, repairTimer, backendCommand,
+      ["--repair-entries", "--json"], { timeoutMs: repairTimeoutMs },
+      function(result) {
+        repairCtx = null
+        if (!result.ok) return
+      })
+    repairCtx = ctx && ctx.active ? ctx : null
+  }
+
   // --fetch-updates exits 0 even offline (offline:true, empty updates); an
   // offline answer must NOT clear the badge, so only a real online result
   // reaches applyUpdates. Never notifies: the backend sent the desktop
@@ -172,6 +189,33 @@ Item {
     fetchCtx = ctx && ctx.active ? ctx : null
   }
 
+  // One --list-installed refresh per service snapshot. `after(parsed)` runs
+  // after setItems with the parse result (null on transport failure). Returns
+  // false when a listing is already in flight; the next sweep retries.
+  function refreshListing(after) {
+    if (listCtx) return false
+    var ctx = Backend.run(listProc, listTimer, backendCommand,
+      ["--list-installed", "--json"], {}, function(result) {
+        listCtx = null
+        var parsed = null
+        if (result.ok) {
+          parsed = Model.parseListJson(result.stdout)
+          if (parsed.ok) {
+            // The runtime verdict (fuse2 probe) rides every listing.
+            Model.setItems(parsed.items, parsed.runtime)
+          } else {
+            console.warn("appimage service: list unparsable:", parsed.error)
+          }
+        } else {
+          console.warn("appimage service: list failed:",
+            result.error, Backend.elide(result.stderr || result.stdout))
+        }
+        if (typeof after === "function") after(parsed)
+      })
+    listCtx = ctx && ctx.active ? ctx : null
+    return true
+  }
+
   // Badge self-heal: applyUpdates only merges into ids the store already
   // holds from the startup sync, so an app integrated after the shell started
   // stayed badge-blind until someone opened the panel. One --list-installed
@@ -182,25 +226,9 @@ Item {
       if (!Model.findItem(updates[i].id)) { unknown = true; break }
     }
     if (!unknown) return
-    if (listCtx) return                     // a heal is in flight; the next sweep retries
-    var ctx = Backend.run(listProc, listTimer, backendCommand,
-      ["--list-installed", "--json"], {}, function(result) {
-        listCtx = null
-        if (result.ok) {
-          var parsed = Model.parseListJson(result.stdout)
-          if (parsed.ok) {
-            // The runtime verdict (fuse2 probe) rides every listing.
-            Model.setItems(parsed.items, parsed.runtime)
-            Model.applyUpdates(updates)
-          } else {
-            console.warn("appimage service: badge heal list unparsable:", parsed.error)
-          }
-        } else {
-          console.warn("appimage service: badge heal list failed:",
-            result.error, Backend.elide(result.stderr || result.stdout))
-        }
-      })
-    listCtx = ctx && ctx.active ? ctx : null
+    refreshListing(function(parsed) {
+      if (parsed && parsed.ok) Model.applyUpdates(updates)
+    })
   }
 
   // ---- background job adoption ---------------------------------------------
@@ -275,24 +303,40 @@ Item {
     jobSurfaced[desktopId] = state + "@" + decision.started
     var name = jobAppName(desktopId)
     if (state === "done") {
+      // Terminal truths retire the mirrored pending verdict at once (the
+      // backend records the same outcome); a listing refresh then reconciles
+      // the installed version/rows and the bar badge without waiting for a
+      // panel open or the next sweep. A failed/skipped-running job keeps the
+      // verdict because nothing was proven about the release.
+      if (decision.status === "updated" || decision.status === "up-to-date") {
+        var retired = Model.retirePendingUpdate(desktopId)
+        if (retired || decision.status === "updated") refreshListing()
+      }
       // Only a genuinely installed release is news: up-to-date and
       // skipped-running were answers to an update the user started in the
       // panel, where the status row already showed them.
       if (decision.status !== "updated") return
-      notifyDesktop("AppImage updated",
-        Backend.elide(decision.newVersion !== ""
-          ? name + " updated to " + decision.newVersion
-          : (decision.message !== ""
-              ? decision.message
-              : name + " was updated"), 160))
+      var updatedBody
+      if (decision.newVersion !== "") {
+        updatedBody = Model.formatTemplate(Model.strings.notifyUpdatedBody,
+          [name, decision.newVersion])
+      } else if (decision.message !== "") {
+        updatedBody = Model.formatTemplate(Model.strings.notifyUpdatedMessageBody,
+          [name, decision.message])
+      } else {
+        updatedBody = Model.formatCount(name, Model.strings.notifyUpdatedFallbackBody)
+      }
+      notifyDesktop(Model.strings.notifyUpdatedTitle, Backend.elide(updatedBody, 160))
     } else if (state === "error") {
       var why = decision.errorText !== "" ? decision.errorText : decision.message
-      notifyDesktop("AppImage update failed",
-        why !== "" ? name + ": " + Backend.elide(why, 160)
-                   : name + ": the update failed")
+      var failedBody = why !== ""
+        ? Model.formatTemplate(Model.strings.notifyFailedBody,
+            [name, Backend.elide(why, 160)])
+        : Model.formatCount(name, Model.strings.notifyFailedFallbackBody)
+      notifyDesktop(Model.strings.notifyFailedTitle, failedBody)
     } else {
-      notifyDesktop("AppImage update interrupted",
-        name + ": the update was interrupted — retry it from the AppImage panel.")
+      notifyDesktop(Model.strings.notifyInterruptedTitle,
+        Model.formatCount(name, Model.strings.notifyInterruptedBody))
     }
   }
 
@@ -314,7 +358,7 @@ Item {
       return
     }
     var ctx = Backend.run(notifyProc, notifyTimer,
-      ["notify-send", "-a", "AppImage for Omarchy", "--expire-time=5000"],
+      ["notify-send", "-a", Model.strings.notifyAppName, "--expire-time=5000"],
       [title, body], {}, function(result) {
         notifyCtx = null
         if (!result.ok) {
@@ -332,10 +376,80 @@ Item {
     notifyDesktop(next[0], next[1])
   }
 
+  // ---- durable "Update all" queue -------------------------------------------
+  //
+  // PanelUpdates' consent card appends pending ids to Model.state.updateAllQueue
+  // and this service (which outlives the panel) drains it one spawn at a time.
+  // The consent card is the --kill-running grant, so every spawn carries it.
+  // A failed/refused spawn is reported against the app and the pump continues
+  // with the next queued id; nothing stalls behind a refused spawn.
+  function pumpUpdateAllQueue() {
+    if (updateAllPumping || updateAllSpawnCtx) return
+    if (Model.updateAllQueueLength() === 0) return
+    updateAllPumping = true
+    var id = ""
+    var item = null
+    var found = false
+    while (Model.updateAllQueueLength() > 0) {
+      id = Model.updateAllQueueShift()
+      if (id === "") break
+      item = Model.findItem(id)
+      // An app that left the store or already has an active job is skipped;
+      // only a genuinely spawnable item leaves the loop with found=true.
+      if (!item || Model.jobActive(id)) continue
+      found = true
+      break
+    }
+    if (!found) {
+      updateAllPumping = false
+      return
+    }
+    if (backendCommand.length === 0) {
+      Model.updateAllQueueClear()
+      Model.setError(Model.strings.backendMissing)
+      updateAllPumping = false
+      return
+    }
+    var spawnId = id
+    var spawnName = String(item.name || item.id)
+    var spawnStatus = Model.formatCount(spawnName, Model.strings.updating)
+    // Status/error/job mutations announce through changed() and re-enter this
+    // pump via syncFromModel; the guard (and the still-set spawn context in the
+    // callback) keeps a notification from shifting the queue behind the spawn
+    // that is being launched or answered.
+    Model.setStatus(spawnStatus)
+    var ctx = Backend.run(updateAllSpawnProc, updateAllSpawnTimer, backendCommand,
+      ["--update", spawnId, "--yes", "--json", "--async", "--kill-running"], {},
+      function(result) {
+        if (Model.state.status === spawnStatus) Model.clearStatus()
+        var action = Model.parseActionJson(result.stdout)
+        if (result.ok && action.ok && action.result === "job-started") {
+          Model.adoptJobDecision(spawnId,
+            JobDocs.provisionalActiveDecision(spawnId))
+        } else {
+          var detail = action.error !== ""
+            ? action.error
+            : (action.message !== ""
+                ? action.message
+                : (result.timedOut ? Model.strings.timeout
+                    : (result.error || Model.strings.backendFailed)))
+          Model.setError(Model.appErrorBanner(spawnName, detail), spawnId)
+        }
+        updateAllSpawnCtx = null
+        pumpUpdateAllQueue()
+      })
+    if (ctx && ctx.active) updateAllSpawnCtx = ctx
+    updateAllPumping = false
+    // A synchronous onDone (no-backend-command) left no context behind, so
+    // nothing else would pump the rest of the queue.
+    if (!updateAllSpawnCtx && Model.updateAllQueueLength() > 0) pumpUpdateAllQueue()
+  }
+
   Component.onCompleted: {
     syncFromModel()
     unsubscribe = Model.subscribe(syncFromModel)
     loadSettings()
+    repairEntries()
   }
 
   Component.onDestruction: {
@@ -423,6 +537,34 @@ Item {
     onTriggered: Backend.handleTimeout(root.listCtx)
   }
 
+  // Dedicated one-shot spawn pair for the startup --repair-entries pass;
+  // never shares a context with settings, listing or fetch traffic.
+  Process {
+    id: repairProc
+    command: []
+    stdout: StdioCollector {
+      id: repairStdout
+      waitForEnd: true
+      // streamed producer-side bound (see Backend.feedStream)
+      onRead: function(data) { Backend.feedStream(root.repairCtx, "stdout", data) }
+    }
+    stderr: StdioCollector {
+      id: repairStderr
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.repairCtx, "stderr", data) }
+    }
+    onStarted: Backend.markStarted(root.repairCtx)
+    onExited: function(exitCode) {
+      Backend.handleExit(root.repairCtx, exitCode, repairStdout.text, repairStderr.text)
+    }
+  }
+
+  Timer {
+    id: repairTimer
+    repeat: false
+    onTriggered: Backend.handleTimeout(root.repairCtx)
+  }
+
   // Single-slot reader for job documents. Adoption reads them synchronously
   // (preload + waitForJob) and stays plain JS. blockLoading is deliberately
   // NOT used: on this Quickshell it defers loads past text() and hands back
@@ -432,6 +574,34 @@ Item {
     path: ""
     preload: true
     printErrors: false
+  }
+
+  // Dedicated spawn pair for the durable Update-all pump; like PanelUpdates'
+  // spawn pair it never shares the short-call pair with refresh traffic.
+  Process {
+    id: updateAllSpawnProc
+    command: []
+    stdout: StdioCollector {
+      id: updateAllSpawnStdout
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.updateAllSpawnCtx, "stdout", data) }
+    }
+    stderr: StdioCollector {
+      id: updateAllSpawnStderr
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.updateAllSpawnCtx, "stderr", data) }
+    }
+    onStarted: Backend.markStarted(root.updateAllSpawnCtx)
+    onExited: function(exitCode) {
+      Backend.handleExit(root.updateAllSpawnCtx, exitCode,
+        updateAllSpawnStdout.text, updateAllSpawnStderr.text)
+    }
+  }
+
+  Timer {
+    id: updateAllSpawnTimer
+    repeat: false
+    onTriggered: Backend.handleTimeout(root.updateAllSpawnCtx)
   }
 
   // Fire-and-forget pair for job-outcome notifications, same wiring as

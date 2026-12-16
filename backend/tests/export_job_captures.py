@@ -10,12 +10,12 @@
 # Provenance of each capture (all documents are produced by the backend's
 # own machinery in a FakeXDG sandbox, never hand-typed):
 #   job-starting / -downloading / -verifying / -replacing
-#       A jobs.JobWriter walked through the exact calls cli._job_entrypoint's
+#       A jobs.JobWriter walked through the exact calls _job_entrypoint's
 #       pipeline makes (constructor, stage('downloading', manager),
 #       progress_cb(0.42), progress_cb(>=0.999), stage('replacing')) — the
 #       writer's own atomic write_job produces the bytes on disk.
 #   job-done-updated / job-error / job-done-skipped-running
-#       cli._job_entrypoint run in-process end to end (the same entrypoint
+#       _job_entrypoint run in-process end to end (the same entrypoint
 #       the detached grandchild executes): a loopback fixture server serves
 #       a zsync release; the error case fails fail-closed on a SHA-1-less
 #       control file, the skipped-running case trips the running guard, the
@@ -44,7 +44,9 @@ import helpers
 from helpers import FakeXDGTestCase, FixtureHTTPServer, download_fixture
 from test_jobs import _zsync_control
 
-from omarchy_appimage import cli, jobs, net, utils
+from omarchy_appimage import jobs, net, utils
+from omarchy_appimage.commands.envelope import appimage_provider
+from omarchy_appimage.commands.jobs import _job_entrypoint
 from omarchy_appimage.ini_config import Config
 
 CAPTURES_DIR = os.path.join(helpers.BACKEND_DIR, '..', 'tests-js', 'captures')
@@ -85,11 +87,11 @@ class JobCaptureExportTests(FakeXDGTestCase):
         self.doc_path = jobs.job_document_path('fakeapp.desktop')
 
     def _set_source(self, url):
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater', {'url': url})
 
     def _run_entrypoint(self):
-        return cli._job_entrypoint('fakeapp.desktop', 'fakeapp',
+        return _job_entrypoint('fakeapp.desktop', 'fakeapp',
                                    keep_both=False, force=False)
 
     # ------------------------------------------------------------ 01: walk

@@ -45,13 +45,11 @@ BarWidget {
   readonly property color effectiveDropColor: dropHover ? Color.accent
     : (button.active && button.useActiveColor ? button.activeColor : button.foreground)
 
-  // The bar host injects no manifest, so the canonical third-party plugin
-  // install location is the best guess for the backend script at login. The
-  // panel later reconfigures the store from its injected manifest.__sourceDir,
+  // The bar host injects no manifest, so the shared Model policy falls back
+  // to the canonical third-party plugin install location at login. The panel
+  // later reconfigures the store from its injected manifest.__sourceDir,
   // which is authoritative; this only seeds the badge count early.
   readonly property string homeDir: Quickshell.env("HOME") || ""
-  readonly property string backendScript: homeDir + "/.config/omarchy/plugins/"
-    + moduleName + "/backend/main.py"
 
   function shellHost() {
     return bar && bar.shell ? bar.shell : null
@@ -103,7 +101,10 @@ BarWidget {
 
   function startupSync() {
     if (!Model.claimStartupSync()) return
-    var ctx = Backend.run(syncProc, syncTimer, ["python3", backendScript],
+    var command = Model.backendCommandFor(
+      null, moduleName, homeDir, Model.state.backendCommand)
+    if (command.length === 0) return
+    var ctx = Backend.run(syncProc, syncTimer, command,
       ["--list-installed", "--json"], {}, function(result) {
         if (result.ok) {
           var parsed = Model.parseListJson(result.stdout)

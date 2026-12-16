@@ -20,7 +20,8 @@ from unittest import mock
 
 from helpers import FakeXDGTestCase
 
-from omarchy_appimage import cli, pick_file
+from omarchy_appimage import pick_file
+from omarchy_appimage.commands.settings import cmd_pick_file
 
 
 PORTAL_HANDLE = ('/org/freedesktop/portal/desktop/request/'
@@ -383,7 +384,7 @@ class PickCliTests(InProcessCliMixin, PickTestCase):
 
     def test_cli_json_document_matches_contract(self):
         self._picked_portal()
-        out, err, code = self.run_cmd(cli.cmd_pick_file, ['--json'])
+        out, err, code = self.run_cmd(cmd_pick_file, ['--json'])
         self.assertEqual(code, 0, err)
         self.assertEqual(err, '')
         # stdout is exactly one JSON document with a single newline
@@ -396,7 +397,7 @@ class PickCliTests(InProcessCliMixin, PickTestCase):
 
     def test_cli_plain_output_prints_path(self):
         self._picked_portal()
-        out, err, code = self.run_cmd(cli.cmd_pick_file, [])
+        out, err, code = self.run_cmd(cmd_pick_file, [])
         self.assertEqual(code, 0, err)
         self.assertEqual(out, '/home/u/AppImages/nvim.AppImage\n')
 
@@ -404,7 +405,7 @@ class PickCliTests(InProcessCliMixin, PickTestCase):
         oneshot, _spawned = self.use(FakeOneShot(), FakeMonitorProc(b''),
                                      available=('gdbus',))
         self.portal_ready(oneshot)
-        out, err, code = self.run_cmd(cli.cmd_pick_file, ['--json'])
+        out, err, code = self.run_cmd(cmd_pick_file, ['--json'])
         self.assertEqual(code, 1)
         self.assertIn('Error', err)
         payload = json.loads(out)
@@ -414,12 +415,12 @@ class PickCliTests(InProcessCliMixin, PickTestCase):
 
     def test_cli_unavailable_exits_0_both_modes(self):
         self.use(FakeOneShot(), available=())
-        out, err, code = self.run_cmd(cli.cmd_pick_file, ['--json'])
+        out, err, code = self.run_cmd(cmd_pick_file, ['--json'])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['result'], 'unavailable')
 
         self.use(FakeOneShot(), available=())
-        out, err, code = self.run_cmd(cli.cmd_pick_file, [])
+        out, err, code = self.run_cmd(cmd_pick_file, [])
         self.assertEqual(code, 0)
         # plain mode prints the user-facing message (keep the path field)
         self.assertEqual(out, pick_file.UNAVAILABLE_MESSAGE + '\n')
@@ -428,7 +429,7 @@ class PickCliTests(InProcessCliMixin, PickTestCase):
         oneshot, _spawned = self.use(FakeOneShot(), FakeMonitorProc(
             response_line(1)))
         self.portal_ready(oneshot)
-        out, err, code = self.run_cmd(cli.cmd_pick_file, ['--json'])
+        out, err, code = self.run_cmd(cmd_pick_file, ['--json'])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['result'], 'cancelled')
 

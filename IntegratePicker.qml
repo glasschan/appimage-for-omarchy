@@ -54,6 +54,9 @@ BorderSurface {
   signal quickPicked(string path)
   signal previewConfirmed()
   signal previewDismissed()
+  // Esc in the path field (the panel routes it through the shared Escape
+  // order: preview -> picker -> panel close).
+  signal cancelRequested()
   // Focus deltas from the Loader-created field (the panel's key catcher
   // accumulates a focus count).
   signal fieldFocusChanged(int delta)
@@ -142,6 +145,7 @@ BorderSurface {
 
     Text {
       text: pickerCard.strings.pickerTitle
+      textFormat: Text.PlainText
       color: pickerCard.foreground
       font.family: pickerCard.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -167,7 +171,9 @@ BorderSurface {
         // Locked with Go/Downloads while a preview runs: a fill mid-call could
         // only produce an answer the stale-drop has to throw away.
         enabled: !pickerCard.pickerBusy
+        focusable: true
         anchors.verticalCenter: parent.verticalCenter
+        Accessible.name: text
         foreground: pickerCard.foreground
         accent: Color.accent
         fontFamily: pickerCard.fontFamily
@@ -186,7 +192,9 @@ BorderSurface {
             : (pickerCard.previewOpen ? pickerCard.strings.previewConfirm
               : pickerCard.strings.pickerGo))
         enabled: !pickerCard.pickerBusy && pickerCard.pickerPath.trim() !== ""
+        focusable: true
         anchors.verticalCenter: parent.verticalCenter
+        Accessible.name: text
         foreground: pickerCard.foreground
         accent: Color.accent
         fontFamily: pickerCard.fontFamily
@@ -217,6 +225,7 @@ BorderSurface {
     Text {
       visible: pickerCard.pickerFiles.length > 0
       text: pickerCard.strings.pickerDownloads
+      textFormat: Text.PlainText
       color: pickerCard.dim
       font.family: pickerCard.fontFamily
       font.pixelSize: Style.font.caption
@@ -252,6 +261,8 @@ BorderSurface {
             fontFamily: pickerCard.fontFamily
             fontSize: Style.font.caption
             enabled: !pickerCard.pickerBusy
+            focusable: true
+            Accessible.name: modelData.name
             // Quick-picks ride the same confirm flow: seed the field so the
             // preview (and a later Confirm) name the exact file.
             onClicked: pickerCard.quickPicked(modelData.path)
@@ -263,6 +274,7 @@ BorderSurface {
     Text {
       visible: pickerCard.pickerFiles.length === 0
       text: pickerCard.strings.pickerDownloadsEmpty
+      textFormat: Text.PlainText
       color: pickerCard.dim
       font.family: pickerCard.fontFamily
       font.pixelSize: Style.font.caption
@@ -287,8 +299,10 @@ BorderSurface {
       implicitHeight: Math.max(Style.spacing.controlHeight, Style.font.body + Style.spacing.controlPaddingY * 2)
       enabled: !pickerCard.busyIntegrate && !pickerCard.busyPreview
       value: pickerCard.pickerPath
+      Accessible.name: pickerCard.strings.pickerPlaceholder
       onEdited: function(v) { pickerCard.pathEdited(v) }
       onAccepted: pickerCard.previewRequested()
+      onCanceled: pickerCard.cancelRequested()
       // Same count as the editor fields: the key catcher stays blocked while
       // this field types.
       onActiveFocusChanged: pickerCard.fieldFocusChanged(activeFocus ? 1 : -1)

@@ -329,10 +329,40 @@ class SuperblockQuotaTests(unittest.TestCase):
         source, calls = self._open_source(
             path, self._fake_reader(inode_count=3, bytes_used_total=1000))
         self.assertIsNotNone(source)
-        # exactly one command ran — the extraction; no listing preflight
-        self.assertEqual(len(calls), 1)
+        # a listing quota preflight runs before external extraction
+        self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][0], 'unsquashfs')
-        self.assertNotIn('-ls', calls[0])
+        self.assertIn('-ll', calls[0])
+        self.assertEqual(calls[1][0], 'unsquashfs')
+        self.assertIn('-d', calls[1])
+
+    def test_listing_quota_exceeded_refuses_extraction(self):
+        path = self._garbage_appimage()
+        listing = (b'-rw-r--r-- 0/0 10 2026-01-01 00:00 '
+                   b'usr/share/one\n' * 8)
+        calls = []
+
+        def fake_run_command(command, **kwargs):
+            calls.append(command)
+            return mock.Mock(returncode=0, stdout=listing, stderr=b'')
+
+        with mock.patch.object(extractor, '_VfsSource',
+                               side_effect=SquashfsError('stdlib failed')), \
+                mock.patch.object(extractor.elf, 'get_squashfs_offset',
+                                  return_value=0), \
+                mock.patch.object(extractor.shutil, 'which',
+                                  return_value='/usr/bin/unsquashfs'), \
+                mock.patch.object(extractor, 'run_command',
+                                  side_effect=fake_run_command), \
+                mock.patch.object(extractor, 'MAX_EXTRACT_FILES', 5), \
+                mock.patch.object(extractor, 'SquashfsReader',
+                                  self._fake_reader(inode_count=3,
+                                                    bytes_used_total=1000)):
+            with self.assertRaisesRegex(SquashfsError, 'quota'):
+                extractor._open_source(path)
+        # only the listing preflight ran; extraction was refused
+        self.assertEqual(len(calls), 1)
+        self.assertIn('-ll', calls[0])
 
     def test_superblock_quota_exceeded_refuses_extraction(self):
         path = self._garbage_appimage()

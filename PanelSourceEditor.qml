@@ -1,15 +1,60 @@
 import QtQuick
+import qs.Commons
 import "lib/Backend.js" as Backend
 
 // Per-app update-source editor controller for Panel.qml (the inline editor
 // under each row). Non-visual wiring: the editor's state stays on the panel;
-// this controller owns the open/close/rebuild/save flow. All calls ride the
-// panel's shared callBackend pair.
+// this controller owns the open/close/rebuild/save flow and the asynchronous
+// --get-update-source prefill. All calls ride the panel's shared callBackend
+// pair.
 Item {
   id: sourceEditor
 
   // The owning panel (untyped on purpose: no import cycle).
   property var panel
+
+  // Prefill request generation: closing/switching rows makes any late answer
+  // stale so it cannot overwrite the newly opened editor.
+  property int prefillGeneration: 0
+  property int prefillAttempts: 0
+  property string prefillItemId: ""
+  // User edits made while a prefill was in flight: the callback must never
+  // clobber edited values or a manager the user already picked.
+  property bool userEditedManager: false
+  property var userEditedKeys: ({})
+
+  // Retry --get-update-source when the shared backend process is busy: a wait
+  // is not a failure and must not leave a blank form looking loaded.
+  Timer {
+    id: prefillRetryTimer
+    interval: 300
+    repeat: false
+    onTriggered: sourceEditor.requestPrefill()
+  }
+
+  function hasFieldEdits() {
+    for (var key in userEditedKeys) {
+      if (userEditedKeys[key] === true) return true
+    }
+    return false
+  }
+
+  function staticWarningFor(managerName, url) {
+    if (managerName !== "StaticFileUpdater") return ""
+    var text = String(url || "").trim()
+    if (text === "") return ""
+    var path = text.split("#")[0].split("?")[0]
+    if (/\.zsync$/i.test(path)) return ""
+    return panel.strings.managerStatic + ": " + panel.strings.cannotVerify
+      + " (.zsync)"
+  }
+
+  function refreshStaticWarning(url) {
+    var warning = staticWarningFor(panel.sourceEditManager, url)
+    panel.sourceWarning = warning
+    if (warning !== "") panel.modelApi.setTransientStatus(warning)
+    else panel.modelApi.noteOutcome(panel.sourceEditId)
+  }
 
   // Seed the manager dropdown (empty = no source configured) and blank field
   // values, then pre-fill the stored source asynchronously via
@@ -26,54 +71,225 @@ Item {
     // so both must be live before sourceEditId lands last.
     panel.sourceEditName = item.name
     panel.sourceEditManager = item.manager
+    userEditedManager = false
+    userEditedKeys = {}
+    panel.sourceWarning = ""
     rebuildSourceEditValues()
     panel.sourceEditId = item.id
     // Switched rows empty the previous row's Repeater model, which destroys its
     // fields.
     panel.textFieldFocusCount = 0
-    // Coarse reveal: the editor may sit below the fold of a long list.
+    panel.sourceDropdownOpen = false
+    scrollToSourceEditor(item)
+    startPrefill(item)
+  }
+
+  // Scroll the edited row (not the bottom of the list) into view so its
+  // expanded inline editor is visible. Uses the row's real y when the
+  // Repeater delegate can be located, otherwise an estimated row height, and
+  // clamps to the short-list case where content fits without scrolling.
+  function scrollToSourceEditor(item) {
     Qt.callLater(function() {
-      if (panel.sourceEditId !== "" && panel.listFlickRef) {
-        panel.listFlickRef.contentY = Math.max(0,
-          panel.listFlickRef.contentHeight - panel.listFlickRef.height)
+      if (panel.sourceEditId !== item.id) return
+      var flick = panel.listFlickRef
+      if (!flick) return
+      var index = panel.items.indexOf(item)
+      if (index < 0) {
+        index = 0
+        for (var j = 0; j < panel.items.length; j++) {
+          if (panel.items[j] && panel.items[j].id === item.id) {
+            index = j
+            break
+          }
+        }
       }
-    })
-    // Async pre-fill: the editor rendered blank instantly; fill it from the
-    // stored config once the backend answers. Bail out when the user closed the
-    // editor or switched rows while the call was in flight, or when the call
-    // failed.
-    panel.callBackend(["--get-update-source", item.id, "--json"], null,
-        function(result) {
-      if (panel.sourceEditId !== item.id || !result.ok) return
-      var doc = Backend.parseJson(result.stdout)
-      if (!doc || doc.result !== "ok") return
-      // Same ordering as the instant path: manager live before the values
-      // rebuild.
-      if (doc.manager) panel.sourceEditManager = doc.manager
-      rebuildSourceEditValues()
-      var config = doc.config || {}
-      for (var key in config) {
-        // Plain key writes only: the map object is never swapped under a live
-        // field binding (see setSourceValue).
-        panel.sourceEditValues[key] = String(config[key])
+      var row = null
+      if (panel.listColRef) {
+        var kids = panel.listColRef.children
+        for (var i = 0; i < kids.length; i++) {
+          var child = kids[i]
+          if (!child || !child.modelData) continue
+          if (child.modelData === item
+              || (item && child.modelData.id === item.id)) {
+            row = child
+            break
+          }
+        }
       }
-      // Key writes carry no change signal, so republish the filled map as one
-      // replacement to make every binding re-read.
-      var filled = {}
-      for (var k in panel.sourceEditValues) filled[k] = panel.sourceEditValues[k]
-      panel.sourceEditValues = filled
+      var estimated = Style.font.body + Style.font.caption * 3
+        + Style.spacing.xxs * 3 + Style.spacing.sm * 2 + Style.spacing.xs
+      var y = row ? row.y : index * estimated
+      var maxY = Math.max(0, flick.contentHeight - flick.height)
+      flick.contentY = Math.max(0, Math.min(maxY, y - Style.spacing.xs))
     })
   }
 
+  function startPrefill(item) {
+    prefillGeneration++
+    prefillAttempts = 0
+    prefillItemId = item.id
+    prefillRetryTimer.stop()
+    panel.sourceLoading = true
+    panel.sourcePrefillFailed = false
+    // Loading disables Save (and the fields) until the stored source is
+    // known: saving the blank defaults would overwrite allow_prereleases etc.
+    panel.sourceBusy = true
+    panel.modelApi.setStatus(panel.strings.loading)
+    requestPrefill()
+  }
+
+  function requestPrefill() {
+    var itemId = prefillItemId
+    if (itemId === "" || panel.sourceEditId !== itemId) return
+    var item = panel.modelApi.findItem(itemId)
+    if (!item) {
+      panel.sourceLoading = false
+      panel.sourceBusy = false
+      panel.sourcePrefillFailed = true
+      if (panel.modelApi.snapshot().status === panel.strings.loading) {
+        panel.modelApi.clearStatus()
+      }
+      panel.tryConsumePendingDrop()
+      return
+    }
+    var generation = prefillGeneration
+    if (panel.backendCommand.length === 0) {
+      if (generation !== prefillGeneration) return
+      failPrefill(item, panel.strings.backendMissing)
+      return
+    }
+    panel.callBackend(["--get-update-source", itemId, "--json"], null,
+        function(result) {
+      if (generation !== prefillGeneration || panel.sourceEditId !== itemId) return
+      if (result.wait === true) {
+        // Shared Process busy: retry shortly while keeping the form marked
+        // loading, rather than returning silently with defaults on screen.
+        if (prefillAttempts < 10) {
+          prefillAttempts++
+          prefillRetryTimer.restart()
+          return
+        }
+        // The shared process stayed busy through every retry: report the
+        // wait (not a parse failure) and fail closed so no defaults save.
+        panel.modelApi.setStatus(panel.strings.operationBusy)
+        failPrefill(item)
+        return
+      }
+      finishPrefill(item, result)
+    })
+  }
+
+  // Finish a prefill while the loading/busy flags are still set: a store
+  // change during error/status reporting must not let a parked bar-widget drop
+  // open the picker and close the editor mid-update. Flags clear at the end.
+  function endPrefill(hadLoadingStatus) {
+    panel.sourceLoading = false
+    panel.sourceBusy = false
+    if (hadLoadingStatus
+        && panel.modelApi.snapshot().status === panel.strings.loading) {
+      panel.modelApi.clearStatus()
+    }
+    if (panel.sourceWarning !== "" && panel.sourceEditId !== "") {
+      panel.modelApi.setTransientStatus(panel.sourceWarning)
+    }
+    panel.tryConsumePendingDrop()
+  }
+
+  function failPrefill(item, message) {
+    panel.sourcePrefillFailed = true
+    if (message) {
+      panel.modelApi.setError(panel.modelApi.appErrorBanner(item.name, message),
+        item.id)
+    }
+    endPrefill(true)
+  }
+
+  function finishPrefill(item, result) {
+    var hadLoadingStatus = panel.modelApi.snapshot().status === panel.strings.loading
+    var failed = false
+    if (!result.ok) {
+      panel.reportFailure(result, "get-update-source", item)
+      failed = true
+    } else {
+      var doc = Backend.parseJson(result.stdout)
+      if (!doc || typeof doc !== "object" || doc.result === "error") {
+        var detail = doc && doc.result === "error" && doc.error
+          ? String(doc.error) : panel.friendlyParseError("")
+        panel.modelApi.setError(panel.modelApi.appErrorBanner(item.name, detail),
+          item.id)
+        failed = true
+      } else if (doc.result === "no-source") {
+        // Nothing stored to preserve: the row's defaults are the real state.
+        failed = false
+      } else if (doc.result !== "ok") {
+        panel.modelApi.setError(
+          panel.modelApi.appErrorBanner(item.name, panel.strings.backendFailed),
+          item.id)
+        failed = true
+      } else {
+        applyPrefillDoc(item, doc)
+      }
+    }
+    panel.sourcePrefillFailed = failed
+    endPrefill(hadLoadingStatus)
+  }
+
+  function applyPrefillDoc(item, doc) {
+    // User already picked a manager: keep their manager and field state.
+    if (userEditedManager) return
+    var config = doc.config && typeof doc.config === "object" ? doc.config : {}
+    var docManager = typeof doc.manager === "string" ? doc.manager : ""
+    var edited = hasFieldEdits()
+    if (docManager !== "" && docManager !== panel.sourceEditManager) {
+      // Swapping the field set under user edits would discard them.
+      if (edited) return
+      panel.sourceEditManager = docManager
+      rebuildSourceEditValues()
+    }
+    for (var key in config) {
+      // Never clobber a field the user already edited.
+      if (userEditedKeys[key] === true) continue
+      panel.sourceEditValues[key] = String(config[key])
+    }
+    if (panel.sourceEditManager === "StaticFileUpdater") {
+      panel.sourceWarning = staticWarningFor(panel.sourceEditManager,
+        panel.sourceEditValues["url"] || "")
+      if (panel.sourceWarning !== "") {
+        panel.modelApi.setTransientStatus(panel.sourceWarning)
+      }
+    } else {
+      panel.sourceWarning = ""
+    }
+    // Key writes carry no change signal, so republish the filled map as one
+    // replacement to make every binding re-read.
+    var filled = {}
+    for (var k in panel.sourceEditValues) filled[k] = panel.sourceEditValues[k]
+    panel.sourceEditValues = filled
+  }
+
   function closeSourceEditor() {
+    var wasPrefillLoading = panel.sourceLoading
+    prefillGeneration++
+    prefillRetryTimer.stop()
+    prefillItemId = ""
     panel.sourceEditId = ""
     panel.sourceEditName = ""
     panel.sourceEditManager = ""
     panel.sourceEditValues = {}
+    panel.sourceLoading = false
+    panel.sourcePrefillFailed = false
+    panel.sourceWarning = ""
+    if (panel.modelApi.snapshot().status === panel.strings.loading) {
+      panel.modelApi.clearStatus()
+    }
+    // Only a prefill-owned busy flag ends with the editor; an in-flight save
+    // keeps its own busy claim until its callback returns.
+    if (wasPrefillLoading) panel.sourceBusy = false
     // Loader-destroyed fields may never deliver their final
     // activeFocusChanged(false); zero the count so the key catcher cannot stay
     // blocked forever.
     panel.textFieldFocusCount = 0
+    panel.sourceDropdownOpen = false
   }
 
   function rebuildSourceEditValues() {
@@ -88,6 +304,22 @@ Item {
     // same skipped-leave reason as closeSourceEditor.
     panel.textFieldFocusCount = 0
     panel.sourceEditValues = values
+    panel.sourceWarning = staticWarningFor(panel.sourceEditManager, "")
+  }
+
+  // User picked a manager from the dropdown: this is an explicit source
+  // edit, so a failed/stale prefill can no longer overwrite it.
+  function selectManager(value) {
+    userEditedManager = true
+    userEditedKeys = {}
+    panel.sourceEditManager = value
+    panel.sourcePrefillFailed = false
+    panel.modelApi.noteOutcome(panel.sourceEditId)
+    rebuildSourceEditValues()
+    if (value === "StaticFileUpdater") {
+      // No URL yet; the warning appears once a non-.zsync URL is entered.
+      panel.sourceWarning = staticWarningFor(value, "")
+    }
   }
 
   function setSourceValue(key, value) {
@@ -96,6 +328,10 @@ Item {
     // pre-fill in openSourceEditor are the only writers that replace the
     // object (both outside a typing session).
     panel.sourceEditValues[key] = value
+    userEditedKeys[key] = true
+    if (panel.sourceEditManager === "StaticFileUpdater" && key === "url") {
+      refreshStaticWarning(value)
+    }
   }
 
   // Persist the edited source. argv keeps every token a single literal: ids,
@@ -103,10 +339,27 @@ Item {
   // backend validates what its manager needs and answers with a clean
   // {"result":"error"} document otherwise.
   function saveSource() {
-    if (panel.sourceBusy || panel.sourceEditId === "" || panel.sourceEditManager === "") return
-    var args = ["--set-update-source", panel.sourceEditId, "--manager",
-                panel.sourceEditManager, "--json"]
-    var mgr = panel.modelApi.managersByName()[panel.sourceEditManager]
+    if (panel.sourceBusy || panel.sourceLoading || panel.sourceEditId === ""
+        || panel.sourceEditManager === "") return
+    // Failed prefill must not silently save the blank defaults, especially a
+    // bool that would overwrite the stored allow_prereleases=true.
+    if (panel.sourcePrefillFailed) return
+    var editId = panel.sourceEditId
+    var manager = panel.sourceEditManager
+    if (manager === "StaticFileUpdater") {
+      var url = String(panel.sourceEditValues["url"] || "").trim()
+      var warning = staticWarningFor(manager, url)
+      if (warning !== "") {
+        // A plain static URL is check-only: refuse the misleading save so the
+        // user learns it cannot verify or install updates.
+        panel.sourceWarning = warning
+        panel.modelApi.setError(warning, editId)
+        return
+      }
+    }
+    var args = ["--set-update-source", editId, "--manager",
+                manager, "--json"]
+    var mgr = panel.modelApi.managersByName()[manager]
     if (mgr) {
       for (var i = 0; i < mgr.fields.length; i++) {
         var field = mgr.fields[i]
@@ -121,17 +374,15 @@ Item {
     }
     panel.sourceBusy = true
     panel.modelApi.clearError()
-    panel.syncFromModel()
     panel.callBackend(args, null, function(result) {
       panel.sourceBusy = false
       if (result.ok) {
         panel.modelApi.setStatus(panel.strings.sourceSaved)
         panel.modelApi.clearError()
-        closeSourceEditor()
+        if (panel.sourceEditId === editId) closeSourceEditor()
       } else {
         panel.reportFailure(result, "set-update-source")
       }
-      panel.syncFromModel()
       // Manager names ride on --list-installed; refresh the rows.
       panel.refresh()
     })
@@ -139,20 +390,19 @@ Item {
 
   function unsetSource() {
     if (panel.sourceBusy || panel.sourceEditId === "") return
+    var editId = panel.sourceEditId
     panel.sourceBusy = true
     panel.modelApi.clearError()
-    panel.syncFromModel()
-    panel.callBackend(["--set-update-source", panel.sourceEditId, "--unset", "--json"], null,
+    panel.callBackend(["--set-update-source", editId, "--unset", "--json"], null,
         function(result) {
       panel.sourceBusy = false
       if (result.ok) {
         panel.modelApi.setStatus(panel.strings.sourceUnsetDone)
         panel.modelApi.clearError()
-        closeSourceEditor()
+        if (panel.sourceEditId === editId) closeSourceEditor()
       } else {
         panel.reportFailure(result, "set-update-source")
       }
-      panel.syncFromModel()
       panel.refresh()
     })
   }

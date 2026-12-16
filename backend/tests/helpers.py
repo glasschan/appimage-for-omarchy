@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
-import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -22,23 +22,26 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 FIXTURES_DIR = '/tmp/appimage-testfiles'
-NVIM_FIXTURE = os.path.join(FIXTURES_DIR, 'nvim.appimage')
-NVIM_FIXTURE_URL = ('https://github.com/neovim/neovim/releases/download/'
-                    'v0.11.3/nvim-linux-x86_64.appimage')
-NVIM_SQUASHFS_OFFSET = 944632  # ground truth (build-aux/get_appimage_offset.sh)
+# Versioned name: a stale real download at the old `nvim.appimage` path
+# must never satisfy the hermetic tests.
+NVIM_FIXTURE = os.path.join(FIXTURES_DIR, 'nvim-hermetic-v1.appimage')
 
 
 def download_fixture() -> str:
-    """Ensure the neovim type-2 AppImage fixture exists; None on failure."""
-    if os.path.exists(NVIM_FIXTURE):
-        return NVIM_FIXTURE
+    """Return the deterministic, offline Neovim-shaped type-2 AppImage
+    fixture, materializing it on first use (None on filesystem failure).
+
+    The fixture is generated in-process from stdlib primitives by
+    `_hermetic_appimage_bytes()`; nothing here performs network I/O. The
+    historical function name is kept so every existing consumer works
+    unchanged.
+    """
     try:
-        os.makedirs(FIXTURES_DIR, exist_ok=True)
-        tmp = NVIM_FIXTURE + '.part'
-        urllib.request.urlretrieve(NVIM_FIXTURE_URL, tmp)
-        os.replace(tmp, NVIM_FIXTURE)
-        os.chmod(NVIM_FIXTURE, 0o755)
-    except Exception:
+        if not os.path.exists(NVIM_FIXTURE) \
+                or os.path.getsize(NVIM_FIXTURE) != \
+                len(_hermetic_appimage_bytes()):
+            write_fixture(NVIM_FIXTURE)
+    except OSError:
         return None
     return NVIM_FIXTURE
 
@@ -54,19 +57,25 @@ class FakeXDGTestCase(unittest.TestCase):
         self.data_home = os.path.join(self.sandbox, 'data')
         self.config_home = os.path.join(self.sandbox, 'config')
         self.state_home = os.path.join(self.sandbox, 'state')
+        self.cache_home = os.path.join(self.sandbox, 'cache')
+        self.runtime_dir = os.path.join(self.sandbox, 'runtime')
         self.home = os.path.join(self.sandbox, 'home')
         for d in (self.data_home, self.config_home, self.state_home,
-                  self.home):
+                  self.cache_home, self.runtime_dir, self.home):
             os.makedirs(d, exist_ok=True)
+        os.chmod(self.runtime_dir, 0o700)
 
+        self._isolated_env = {
+            'HOME': self.home,
+            'XDG_DATA_HOME': self.data_home,
+            'XDG_CONFIG_HOME': self.config_home,
+            'XDG_STATE_HOME': self.state_home,
+            'XDG_CACHE_HOME': self.cache_home,
+            'XDG_RUNTIME_DIR': self.runtime_dir,
+        }
         self._old_env = {k: os.environ.get(k)
-                         for k in ('HOME', 'XDG_DATA_HOME',
-                                   'XDG_CONFIG_HOME', 'XDG_STATE_HOME')}
-
-        os.environ['HOME'] = self.home
-        os.environ['XDG_DATA_HOME'] = self.data_home
-        os.environ['XDG_CONFIG_HOME'] = self.config_home
-        os.environ['XDG_STATE_HOME'] = self.state_home
+                         for k in self._isolated_env}
+        os.environ.update(self._isolated_env)
 
         self.addCleanup(self._restore)
         self.addCleanup(shutil.rmtree, self.sandbox, ignore_errors=True)
@@ -144,18 +153,22 @@ X-AppImage-Version=1.0
 
     # ---------------------------------------------------------- subprocess
 
-    def run_cli(self, *args, check=False, extra_env: dict = None
-                ) -> subprocess.CompletedProcess:
+    def cli_env(self, extra_env: dict = None) -> dict:
+        """The environment a child CLI runs with: the full XDG sandbox
+        (including XDG_STATE_HOME, where the plugin keeps its state) plus
+        any caller overrides."""
         env = dict(os.environ)
-        env['HOME'] = self.home
-        env['XDG_DATA_HOME'] = self.data_home
-        env['XDG_CONFIG_HOME'] = self.config_home
+        env.update(self._isolated_env)
         if extra_env:
             env.update(extra_env)
+        return env
+
+    def run_cli(self, *args, check=False, extra_env: dict = None
+                ) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, MAIN_PY, *args],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=env, timeout=300, check=check)
+            env=self.cli_env(extra_env), timeout=300, check=check)
 
 
 def make_minimal_elf(is64: bool = True, big_endian: bool = False,
@@ -253,6 +266,276 @@ def make_elf_with_sections(sections: dict, is64: bool = True,
         blob += content
     blob += strtab + bytes(table)
     return blob
+
+
+# ----------------------------------------------------- hermetic AppImage
+# A small, deterministic type-2 AppImage built with stdlib only. It embeds
+# the Neovim-shaped desktop entry/icon/appdata the integration tests rely
+# on, so the whole suite runs offline in seconds.
+
+NVIM_UPD_INFO = ('gh-releases-zsync|neovim|neovim|latest|'
+                 'nvim-linux-x86_64.appimage.zsync')
+NVIM_DESKTOP = (b'[Desktop Entry]\n'
+                b'Type=Application\n'
+                b'Name=Neovim\n'
+                b'Exec=nvim %F\n'
+                b'Icon=nvim\n'
+                b'X-AppImage-Version=v0.11.3\n')
+# > 2 blocks at block_size 4096: exercises the multi-block read path without
+# shipping a 10 MB real binary.
+NVIM_BINARY = (b'#!/bin/sh\n'
+               b'# synthetic multi-block payload for the hermetic fixture\n'
+               + b'# padding\n' * 900)
+
+_SQUASHFS_MAGIC = 0x73717368
+_SQUASHFS_INVALID_FRAG = 0xFFFFFFFF
+_SQUASHFS_BLOCK_SIZE = 4096
+
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    body = kind + payload
+    return (struct.pack('>I', len(payload)) + body
+            + struct.pack('>I', zlib.crc32(body) & 0xffffffff))
+
+
+def make_png(width: int = 8, height: int = 8) -> bytes:
+    """A valid minimal RGBA PNG (IHDR/IDAT/IEND only) for icon tests."""
+    ihdr = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
+    raw = bytearray()
+    for _ in range(height):
+        raw.append(0)                      # filter type 0
+        raw.extend(b'\x00\x00\x00\xff' * width)
+    return (b'\x89PNG\r\n\x1a\n'
+            + _png_chunk(b'IHDR', ihdr)
+            + _png_chunk(b'IDAT', zlib.compress(bytes(raw), 9))
+            + _png_chunk(b'IEND', b''))
+
+
+NVIM_PNG = make_png()
+
+
+def _sqfs_meta_block(data: bytes) -> bytes:
+    """One SquashFS metadata block (compressed when worthwhile)."""
+    compressed = zlib.compress(data, 9)
+    if len(compressed) < len(data) and len(compressed) < 0x8000:
+        return struct.pack('<H', len(compressed)) + compressed
+    if len(data) >= 0x8000:
+        raise ValueError('metadata block exceeds the 8 KiB squashfs limit')
+    return struct.pack('<H', 0x8000 | len(data)) + data
+
+
+def _build_hermetic_squashfs() -> bytes:
+    """Build a valid SquashFS 4.0 (gzip) image from a tiny fixed tree.
+
+    Supports directories, regular files with multiple blocks, and
+    symlinks; metadata fits one inode block and one directory block so
+    the reader's offsets are easy to derive exactly."""
+    block_size = _SQUASHFS_BLOCK_SIZE
+    nodes = {}
+
+    def ensure_dir(path: str):
+        existing = nodes.get(path)
+        if existing is not None:
+            return existing
+        if path == '/':
+            node = {'kind': 'dir', 'path': '/', 'name': '',
+                    'parent': None, 'children': []}
+            nodes['/'] = node
+            return node
+        parent_path, name = os.path.split(path)
+        parent = ensure_dir(parent_path or '/')
+        node = {'kind': 'dir', 'path': path, 'name': name,
+                'parent': parent, 'children': []}
+        nodes[path] = node
+        parent['children'].append(node)
+        return node
+
+    ensure_dir('/')
+    files = {
+        '/nvim.desktop': NVIM_DESKTOP,
+        '/AppRun': b'#!/bin/sh\nexit 0\n',
+        '/usr/bin/nvim': NVIM_BINARY,
+        '/usr/share/icons/hicolor/128x128/apps/nvim.png': NVIM_PNG,
+    }
+    symlinks = {
+        '/.DirIcon': 'nvim.png',
+        '/nvim.png': 'usr/share/icons/hicolor/128x128/apps/nvim.png',
+    }
+    for path, data in files.items():
+        parent_path, name = os.path.split(path)
+        parent = ensure_dir(parent_path or '/')
+        node = {'kind': 'file', 'path': path, 'name': name,
+                'parent': parent, 'children': [], 'data': data}
+        nodes[path] = node
+        parent['children'].append(node)
+    for path, target in symlinks.items():
+        parent_path, name = os.path.split(path)
+        parent = ensure_dir(parent_path or '/')
+        node = {'kind': 'symlink', 'path': path, 'name': name,
+                'parent': parent, 'children': [], 'target': target}
+        nodes[path] = node
+        parent['children'].append(node)
+
+    ordered = [nodes['/']] + sorted(
+        (node for path, node in nodes.items() if path != '/'),
+        key=lambda node: node['path'])
+    type_id = {'dir': 1, 'file': 2, 'symlink': 3}
+    for ino, node in enumerate(ordered, 1):
+        node['ino'] = ino
+        node['type'] = type_id[node['kind']]
+
+    image = bytearray(96)       # superblock placeholder
+    for node in ordered:
+        if node['kind'] != 'file':
+            continue
+        data = node['data']
+        blocks = []
+        start = len(image)
+        for offset in range(0, len(data), block_size):
+            chunk = data[offset:offset + block_size]
+            if not chunk:
+                continue
+            compressed = zlib.compress(chunk, 9)
+            blocks.append(len(compressed))
+            image += compressed
+        node['blocks_start'] = start if blocks else 0
+        node['block_list'] = blocks
+
+    inode_pos = 0
+    for node in ordered:
+        node['inode_pos'] = inode_pos
+        if node['kind'] == 'dir':
+            inode_pos += 32
+        elif node['kind'] == 'file':
+            inode_pos += 32 + 4 * len(node['block_list'])
+        else:
+            target = node['target'].encode('utf-8')
+            inode_pos += 24 + len(target)
+
+    dir_stream = bytearray()
+    for node in ordered:
+        if node['kind'] != 'dir':
+            continue
+        node['listing_offset'] = len(dir_stream)
+        children = sorted(node['children'], key=lambda child: child['name'])
+        parts = []
+        for start in range(0, len(children), 256):
+            group = children[start:start + 256]
+            if not group:
+                continue
+            # start_block=0: every inode lives in the single inode block.
+            parts.append(struct.pack('<III', len(group) - 1, 0,
+                                     node['ino']))
+            for child in group:
+                name_bytes = child['name'].encode('utf-8')
+                parts.append(struct.pack(
+                    '<HHHH',
+                    child['inode_pos'] & 0xFFFF,
+                    child['ino'] & 0xFFFF,
+                    child['type'],
+                    len(name_bytes) - 1) + name_bytes)
+        listing = b''.join(parts)
+        dir_stream += listing
+        node['dir_file_size'] = len(listing) + 3
+
+    inode_data = bytearray()
+    for node in ordered:
+        assert len(inode_data) == node['inode_pos']
+        if node['kind'] == 'dir':
+            mode = 0o755
+        elif node['kind'] == 'file':
+            mode = 0o755
+        else:
+            mode = 0o777
+        inode_data += struct.pack(
+            '<HHHHII', node['type'], mode, 0, 0, 0, node['ino'])
+        if node['kind'] == 'dir':
+            parent_ino = (node['parent']['ino'] if node['parent']
+                          else node['ino'])
+            inode_data += struct.pack(
+                '<IIHHI', 0, 2, node['dir_file_size'],
+                node['listing_offset'], parent_ino)
+        elif node['kind'] == 'file':
+            inode_data += struct.pack(
+                '<IIII', node['blocks_start'], _SQUASHFS_INVALID_FRAG,
+                0, len(node['data']))
+            if node['block_list']:
+                inode_data += struct.pack(
+                    '<' + 'I' * len(node['block_list']),
+                    *node['block_list'])
+        else:
+            target = node['target'].encode('utf-8')
+            inode_data += struct.pack('<II', 1, len(target)) + target
+
+    # The reader's inode windows are pos+64; pad so no read walks past
+    # the end of the inode metadata block into the directory table.
+    if len(inode_data) < 1024:
+        inode_data += b'\x00' * (1024 - len(inode_data))
+    if len(inode_data) > 8192:
+        raise ValueError('inode metadata exceeds one squashfs block')
+
+    inode_table_start = len(image)
+    image += _sqfs_meta_block(bytes(inode_data))
+    directory_table_start = len(image)
+    image += _sqfs_meta_block(bytes(dir_stream))
+    bytes_used = len(image)
+    root = nodes['/']
+    root_ref = root['inode_pos']      # inode block offset is 0
+    superblock = struct.pack(
+        '<IIIIIHHHHHHQQQQQQQQ',
+        _SQUASHFS_MAGIC,
+        len(ordered),
+        0,                              # mkfs_time (deterministic)
+        block_size,
+        0,                              # fragment_count
+        1,                              # compression: gzip (zlib)
+        block_size.bit_length() - 1,    # block_log
+        0,                              # flags
+        0,                              # no_ids
+        4, 0,                           # version major/minor
+        root_ref,
+        bytes_used,
+        0, 0,                           # id table / xattrs
+        inode_table_start,
+        directory_table_start,
+        0,                              # fragment table start
+        0)                              # lookup table start
+    image[0:96] = superblock
+    return bytes(image)
+
+
+_NVIM_ELF_PREFIX = make_elf_with_sections({
+    '.upd_info': NVIM_UPD_INFO.encode('utf-8') + b'\x00'})
+NVIM_SQUASHFS_OFFSET = len(_NVIM_ELF_PREFIX)
+
+_FIXTURE_BYTES = None
+
+
+def _hermetic_appimage_bytes() -> bytes:
+    global _FIXTURE_BYTES
+    if _FIXTURE_BYTES is None:
+        _FIXTURE_BYTES = _NVIM_ELF_PREFIX + _build_hermetic_squashfs()
+    return _FIXTURE_BYTES
+
+
+def write_fixture(path: str) -> str:
+    """Atomically materialize the hermetic AppImage fixture at `path`."""
+    data = _hermetic_appimage_bytes()
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.fixture-', dir=directory)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 # ------------------------------------------------------------ local http

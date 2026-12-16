@@ -5,15 +5,14 @@ Every place that writes or spawns a launch builds its command through this
 module, so a change to the launch environment happens here and nowhere
 else.
 
-Two serialisations of the same command exist, both pinned by
-tests/test_launch.py to stay byte-identical to the earlier assemblies:
-the desktop file's ``Exec=`` line (env prefix, quoted image path, arguments
-joined raw) and ``shlex.join(launch_argv(...))`` (every token quoted), which
-is what the repair path writes.
+Two serialisations of the same command exist: the desktop file's ``Exec=``
+line (every token desktop-quoted, standalone field codes kept verbatim) and
+``shlex.join(launch_argv(...))`` (every token quoted), which is what the
+repair path writes.
 
-``panel_launch_argv`` is the token list the panel spawns: whitespace-split
-exec arguments with the desktop field codes dropped, because the panel has
-no file or URL to hand over.
+``panel_launch_argv`` is the token list the panel spawns: exec arguments
+parsed with shlex (whitespace fallback on parse error) with the desktop
+field codes dropped, because the panel has no file or URL to hand over.
 """
 
 import os
@@ -36,9 +35,95 @@ ENTRY_POINT_SCRIPT = 'main.py'
 # nothing can fill them. A partial match (%U1, file%U) is a real argument.
 _FIELD_CODE = re.compile(r'%[fFuUicdk]')
 
-# An env assignment as `env` writes it: NAME=value with a bare variable
-# name (never a path — a path can carry '=' and is not an assignment).
-_ENV_ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
+# An env assignment as `env` writes it: a single safe NAME=value token
+# with a bare variable name and no whitespace, control characters or quotes
+# (never a path — a path can carry '=' and is not an assignment).
+_ENV_ASSIGNMENT = re.compile(
+    r'[A-Za-z_][A-Za-z0-9_]*=[^\s\x00-\x1f"\']*')
+_ENV_PREFIX = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
+
+# Reserved characters in a desktop Exec argument (Desktop Entry spec), plus
+# C0 controls: any token containing one must be double-quoted. Inside the
+# quotes only backslash, double quote, dollar and backtick are escapes.
+_EXEC_RESERVED = frozenset(' \t\n\r"\'\\><~|&;$*?#()`')
+
+
+def _desktop_quote(token):
+    """Quote one desktop Exec token safely; standalone field codes stay
+    verbatim so the launcher can expand or drop them."""
+    if _FIELD_CODE.fullmatch(token):
+        return token
+    if token and not any(ch in _EXEC_RESERVED or ord(ch) < 0x20
+                         or ord(ch) == 0x7f for ch in token):
+        return token
+    escaped = (token.replace('\\', '\\\\').replace('"', '\\"')
+               .replace('$', '\\$').replace('`', '\\`'))
+    return f'"{escaped}"'
+
+
+def _desktop_join(tokens):
+    return ' '.join(_desktop_quote(token) for token in tokens)
+
+
+def _split_desktop_exec(text):
+    """Split a desktop Exec line into tokens, accepting the desktop
+    double-quote escapes and the shlex single-quote form older entries
+    used. Raises ValueError for an unterminated quote or trailing
+    backslash."""
+    tokens = []
+    current = []
+    in_token = False
+    quote = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == '\\' and quote == '"':
+                if index + 1 >= len(text):
+                    raise ValueError('trailing backslash')
+                nxt = text[index + 1]
+                if nxt in ('"', '\\', '$', '`'):
+                    current.append(nxt)
+                else:
+                    current.append('\\')
+                    current.append(nxt)
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+                in_token = True
+                index += 1
+                continue
+            current.append(char)
+            index += 1
+            continue
+        if char.isspace():
+            if in_token:
+                tokens.append(''.join(current))
+                current = []
+                in_token = False
+            index += 1
+            continue
+        if char in ('"', "'"):
+            quote = char
+            in_token = True
+            index += 1
+            continue
+        if char == '\\':
+            if index + 1 >= len(text):
+                raise ValueError('trailing backslash')
+            current.append(text[index + 1])
+            in_token = True
+            index += 2
+            continue
+        current.append(char)
+        in_token = True
+        index += 1
+    if quote is not None:
+        raise ValueError('unterminated quote')
+    if in_token:
+        tokens.append(''.join(current))
+    return tokens
 
 
 def merge_env_variables(current, previous):
@@ -70,16 +155,12 @@ def launch_argv(image_path, exec_arguments, env_variables=(
 
 def launch_exec_text(image_path, exec_arguments, env_variables):
     """The desktop file's ``Exec=`` text: ``env VAR=...`` prefix, the
-    quoted image path, arguments joined raw. Empty arguments leave no
-    trailing space; an empty environment drops the prefix entirely."""
-    env_vars_prefix = f'env {" ".join(env_variables)} ' if env_variables \
-        else ''
-    exec_arguments_text = ' '.join(exec_arguments)
-    return ''.join([
-        env_vars_prefix,
-        shlex.quote(image_path),
-        f' {exec_arguments_text}' if exec_arguments_text else '',
-    ])
+    image path and arguments, every token desktop-quoted. An empty
+    environment drops the prefix entirely."""
+    tokens = [image_path, *exec_arguments]
+    if env_variables:
+        tokens = ['env', *env_variables, *tokens]
+    return _desktop_join(tokens)
 
 
 def entry_point_script(backend_dir) -> str:
@@ -106,22 +187,15 @@ def entry_point_exec_text(backend_dir, image_path, exec_arguments,
                           env_variables=(DESKTOPINTEGRATION_ENV,),
                           python_executable=None):
     """The desktop file's ``Exec=`` text for the entry-point launch: the
-    same serialization rules as ``launch_exec_text`` (env prefix joined
-    with spaces, every path shlex-quoted, arguments joined raw so the
-    desktop field codes survive verbatim). An empty environment drops
-    the ``env`` prefix entirely."""
+    same serialization rules as ``launch_exec_text`` (every token
+    desktop-quoted, standalone desktop field codes preserved verbatim). An
+    empty environment drops the ``env`` prefix entirely."""
     python = python_executable or sys.executable
-    env_vars_prefix = f'env {" ".join(env_variables)} ' if env_variables \
-        else ''
-    exec_arguments_text = ' '.join(exec_arguments)
-    return ''.join([
-        env_vars_prefix,
-        shlex.quote(python), ' ',
-        shlex.quote(entry_point_script(backend_dir)), ' ',
-        EXEC_SCALE_FLAG, ' ',
-        shlex.quote(image_path),
-        f' {exec_arguments_text}' if exec_arguments_text else '',
-    ])
+    tokens = [python, entry_point_script(backend_dir), EXEC_SCALE_FLAG,
+              image_path, *exec_arguments]
+    if env_variables:
+        tokens = ['env', *env_variables, *tokens]
+    return _desktop_join(tokens)
 
 
 def parse_entry_point_exec(exec_text):
@@ -129,17 +203,23 @@ def parse_entry_point_exec(exec_text):
 
     Returns ``{'env_variables', 'image_path', 'arguments'}`` or None when
     the text is not the entry-point shape. The env assignments are
-    recognised between ``env`` and the interpreter only, a bare NAME=value
-    form, never a path."""
+    recognised between ``env`` and the interpreter only, a single safe
+    NAME=value token, never a path."""
     try:
-        tokens = shlex.split(exec_text)
+        tokens = _split_desktop_exec(exec_text)
     except ValueError:
         return None
     index = 1 if tokens and tokens[0] == 'env' else 0
     env_variables = []
-    while index < len(tokens) and _ENV_ASSIGNMENT.match(tokens[index]):
-        env_variables.append(tokens[index])
-        index += 1
+    while index < len(tokens):
+        token = tokens[index]
+        if _ENV_ASSIGNMENT.fullmatch(token):
+            env_variables.append(token)
+            index += 1
+            continue
+        if _ENV_PREFIX.match(token):
+            return None
+        break
     remaining = tokens[index:]
     if len(remaining) < 4:
         return None
@@ -151,16 +231,20 @@ def parse_entry_point_exec(exec_text):
 
 
 def _panel_exec_args(exec_arguments_text):
-    """The image's own launch tokens, whitespace-split with the desktop
-    field codes dropped — the shared token set behind both panel keys
-    (`launch_argv`, `launch_scale_argv`)."""
-    args = exec_arguments_text.split()
+    """The image's own launch tokens, parsed with shlex (whitespace split
+    only when the string cannot be parsed) with the desktop field codes
+    dropped — the shared token set behind both panel keys (`launch_argv`,
+    `launch_scale_argv`)."""
+    try:
+        args = shlex.split(exec_arguments_text)
+    except ValueError:
+        args = exec_arguments_text.split()
     return [a for a in args if not _FIELD_CODE.fullmatch(a)]
 
 
 def panel_launch_argv(image_path, exec_arguments_text):
     """The argv the panel spawns: ``launch_argv`` over the reported
-    exec-argument string, whitespace-split with the desktop field codes
+    exec-argument string parsed with shlex, with the desktop field codes
     dropped."""
     return launch_argv(image_path, _panel_exec_args(exec_arguments_text))
 

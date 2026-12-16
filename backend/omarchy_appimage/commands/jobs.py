@@ -15,11 +15,15 @@ import os
 import select
 import sys
 import time
+from typing import TYPE_CHECKING
 
-from .. import constants, extractor, janitor, jobs
+from .. import constants, extractor, janitor, jobs, procs
 from .envelope import (EXIT_ERROR, EXIT_OK, OperationError, _make_app_json,
                        _print_json, _resolve_target, _running_app_prompt,
                        _updates_state_key, appimage_provider)
+
+if TYPE_CHECKING:  # import cycle: update.py imports jobs helpers at runtime
+    from .update import UpdateResult
 
 
 _JOB_HANDSHAKE_TIMEOUT_SECONDS = 10
@@ -58,7 +62,8 @@ def _cmd_update_async(target: str, keep_both: bool, force: bool,
                         'schema_version': constants.JSON_SCHEMA_VERSION,
                         'result': 'skipped-running',
                         'message': message,
-                        'app': _make_app_json(el),
+                        'app': _make_app_json(el,
+                                             probe=procs._cached_probe()),
                     })
                 else:
                     print(message)
@@ -86,10 +91,7 @@ def _cmd_update_async(target: str, keep_both: bool, force: bool,
             return _refuse_second_job(desktop_id, json_output, active)
 
         try:
-            # `_spawn_update_job` is resolved through the cli facade at
-            # CALL time: it is the tests' patch seam.
-            from .. import cli
-            pid, job_path, log_path = cli._spawn_update_job(
+            pid, job_path, log_path = _spawn_update_job(
                 desktop_id, target, keep_both=keep_both, force=force,
                 log_fd=log_fd, kill_running=kill_running)
         except OSError as e:
@@ -170,15 +172,15 @@ def _job_entrypoint(desktop_id: str, target: str, keep_both: bool,
     sink = {}
     try:
         try:
-            # `run_update` is resolved through the cli facade at CALL
-            # time: it is the tests' patch seam, and the facade re-export
-            # must stay the name the job runner invokes.
-            from .. import cli
-            result = cli.run_update(target, keep_both=keep_both, force=force,
-                                kill_running=kill_running,
-                                progress_cb=writer.progress_cb,
-                                on_stage=writer.stage,
-                                force_quit_sink=sink, claim_owned=False)
+            # local import: update.py imports this module's helpers at
+            # module load time, so a top-level import would be a cycle
+            from . import update as update_commands
+            result = update_commands.run_update(
+                target, keep_both=keep_both, force=force,
+                kill_running=kill_running,
+                progress_cb=writer.progress_cb,
+                on_stage=writer.stage,
+                force_quit_sink=sink, claim_owned=False)
         except Exception as e:
             # the traceback lands in the bounded per-job log (stderr is
             # redirected there), never on stdout
@@ -195,7 +197,7 @@ def _job_entrypoint(desktop_id: str, target: str, keep_both: bool,
         extractor.cleanup_temp_dirs()
 
 
-def _finish_job_document(writer, result: UpdateResult) -> int:
+def _finish_job_document(writer, result: 'UpdateResult') -> int:
     """Map a completed run_update to its terminal job document (same
     verdicts, fail closed, as cmd_update's output branches)."""
     if result.status == 'updated':

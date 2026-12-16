@@ -17,7 +17,11 @@ from unittest import mock
 from cli_support import InProcessCliMixin
 from helpers import (FakeXDGTestCase, download_fixture)
 
-from omarchy_appimage import cli, net
+from omarchy_appimage import net
+from omarchy_appimage.commands.envelope import appimage_provider
+from omarchy_appimage.commands.integrate import cmd_integrate
+from omarchy_appimage.commands.urls import (_auto_set_github_source,
+                                            _github_release_url_data)
 from omarchy_appimage.ini_config import Config
 from omarchy_appimage.provider import AppImageListElement, InstalledStatus
 
@@ -79,24 +83,24 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         self.addCleanup(dl.stop)
 
     def _integrate(self, url=URL, extra_args=()):
-        return self.run_cmd(cli.cmd_integrate, [url, '--yes', '--json',
+        return self.run_cmd(cmd_integrate, [url, '--yes', '--json',
                                                 *extra_args])
 
     # ------------------------------------------------------------ parsing
 
     def test_github_release_url_data_parses(self):
-        d = cli._github_release_url_data(self.URL)
+        d = _github_release_url_data(self.URL)
         self.assertEqual(d, {
             'owner': 'neovim', 'repo': 'neovim',
             'tag': 'v4.5.6', 'filename': 'nvim-4.5.6-linux-x86_64.AppImage',
         })
 
     def test_github_release_url_data_rejects_non_github(self):
-        self.assertIsNone(cli._github_release_url_data(
+        self.assertIsNone(_github_release_url_data(
             'https://example.com/a/b/releases/download/v1/x.AppImage'))
-        self.assertIsNone(cli._github_release_url_data(
+        self.assertIsNone(_github_release_url_data(
             'https://github.com/a/b/releases/tag/v1/x.AppImage'))
-        self.assertIsNone(cli._github_release_url_data('not a url'))
+        self.assertIsNone(_github_release_url_data('not a url'))
 
     # ------------------------------------------------------- auto source
 
@@ -104,7 +108,7 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         el = AppImageListElement(name='X', description='', provider='P',
                                  installed_status=InstalledStatus.INSTALLED,
                                  file_path=os.path.join(self.sandbox, 'x'))
-        cli._auto_set_github_source(el, {
+        _auto_set_github_source(el, {
             'owner': 'neovim', 'repo': 'neovim', 'tag': 'v4.5.6',
             'filename': 'nvim-4.5.6-linux-x86_64.AppImage'})
         cfg = Config.get_app_update_config(el)
@@ -119,7 +123,7 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
                                  file_path=os.path.join(self.sandbox, 'x'))
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': 'https://x/f.appimage'})
-        cli._auto_set_github_source(el, {
+        _auto_set_github_source(el, {
             'owner': 'a', 'repo': 'b', 'tag': 'v1', 'filename': 'b.appimage'})
         cfg = Config.get_app_update_config(el)
         self.assertEqual(cfg['manager'], 'StaticFileUpdater')
@@ -128,7 +132,7 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         el = AppImageListElement(name='X', description='', provider='P',
                                  installed_status=InstalledStatus.INSTALLED,
                                  file_path=os.path.join(self.sandbox, 'x'))
-        cli._auto_set_github_source(el, {
+        _auto_set_github_source(el, {
             'owner': 'a', 'repo': 'b', 'tag': 'v1',
             'filename': 'arch.AppImage'})
         cfg = Config.get_app_update_config(el)
@@ -148,7 +152,7 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         self.assertTrue(os.path.isfile(managed))
 
         # the auto GithubUpdater source is stored
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         cfg = Config.get_app_update_config(el)
         self.assertEqual(cfg['manager'], 'GithubUpdater')
         self.assertEqual(cfg['repo'], 'neovim/neovim')
@@ -174,15 +178,21 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
 
         # degrade the install to what an older plugin would have left: no
         # X-AppImage-Version at all, and the md5 hash in the display Name
-        installed = cli.appimage_provider.list_installed()[0]
+        installed = appimage_provider.list_installed()[0]
         desktop = Path(installed.desktop_file_path)
         kept = [line for line in desktop.read_text().splitlines()
                 if not line.startswith('X-AppImage-Version=')]
         desktop.write_text('\n'.join(
             'Name=Neovim (77efdf)' if line.startswith('Name=') else line
             for line in kept) + '\n')
+        # older installs also predate apps.ini recording the version; the
+        # listing falls back to that record, so drop it too or the
+        # versionless state is not actually simulated
+        record = Config.get_app_config(installed)
+        record.pop('version', None)
+        Config.set_app_config(installed, record)
         self.assertIsNone(
-            cli.appimage_provider.list_installed()[0].version)
+            appimage_provider.list_installed()[0].version)
 
         out, err, code = self._integrate()
         self.assertEqual(code, 0, err)
@@ -191,7 +201,7 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         self.assertEqual(payload['app']['current_version'], 'v4.5.6')
         self.assertEqual(payload['app']['name'], 'Neovim')
 
-        installed = cli.appimage_provider.list_installed()[0]
+        installed = appimage_provider.list_installed()[0]
         self.assertEqual(installed.version, 'v4.5.6')
         self.assertEqual(installed.name, 'Neovim')
 
@@ -206,7 +216,7 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         # (X-AppImage-Version + the 'Name (version)' suffix) instead of
         # being listed with no version at all.
         self._patch_download_and_api()
-        real_load = cli.appimage_provider._load_appimage_metadata
+        real_load = appimage_provider._load_appimage_metadata
         popped = []
 
         def _load_versionless(el):
@@ -216,7 +226,7 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
                 result.desktop_entry.main.pop('X-AppImage-Version', None)
             return result
 
-        with mock.patch.object(cli.appimage_provider,
+        with mock.patch.object(appimage_provider,
                                '_load_appimage_metadata',
                                side_effect=_load_versionless):
             out, err, code = self._integrate()
@@ -225,7 +235,7 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         self.assertEqual(payload['app']['current_version'], 'v4.5.6')
         self.assertEqual(payload['app']['name'], 'Neovim (v4.5.6)')
 
-        installed = cli.appimage_provider.list_installed()[0]
+        installed = appimage_provider.list_installed()[0]
         self.assertEqual(installed.version, 'v4.5.6')
         self.assertEqual(installed.name, 'Neovim (v4.5.6)')
 
@@ -235,13 +245,13 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         # otherwise the app is listed with no version at all.
         self._patch_download_and_api()
         seen = []
-        real = cli.appimage_provider.apply_release_version
+        real = appimage_provider.apply_release_version
 
         def _spy(el, version):
             seen.append(version)
             return real(el, version)
 
-        with mock.patch.object(cli.appimage_provider,
+        with mock.patch.object(appimage_provider,
                                'apply_release_version', side_effect=_spy):
             out, err, code = self._integrate()
         self.assertEqual(code, 0, err)
@@ -256,31 +266,27 @@ class UrlIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         self.assertEqual(code, 1)
         self.assertIn('no sha256 digest', err)
 
-    def test_integrate_url_falls_back_to_static_on_lookup_failure(self):
+    def test_integrate_url_known_provider_lookup_failure_is_refused(self):
         # a /releases/download/ URL on an unknown host classifies as a
-        # Forgejo release; when its release API has no metadata the pasted
-        # URL is installed as a plain static source instead of erroring.
+        # Forgejo release; when its release API has no metadata a known
+        # provider fails closed — it is never downgraded to a
+        # reduced-assurance static install.
         url = 'https://example.com/a/b/releases/download/v1/x.AppImage'
         api = mock.patch.object(net, 'fetch_json',
                                 side_effect=net.NetworkError('404'))
         api.start()
         self.addCleanup(api.stop)
 
-        def _fake_download(u, dest, progress_cb=None, **kwargs):
-            Path(dest).write_bytes(self.body)
-            return len(self.body)
-        dl = mock.patch.object(net, 'download_to_file',
-                               side_effect=_fake_download)
-        dl.start()
+        dl = mock.patch.object(net, 'download_to_file')
+        dl_mock = dl.start()
         self.addCleanup(dl.stop)
 
         out, err, code = self._integrate(url=url)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(_last_json(out)['result'], 'integrated')
-        el = cli.appimage_provider.list_installed()[0]
-        cfg = Config.get_app_update_config(el)
-        self.assertEqual(cfg['manager'], 'StaticFileUpdater')
-        self.assertEqual(cfg['url'], url)
+        self.assertEqual(code, 1)
+        self.assertIn('could not resolve release metadata', err)
+        self.assertIn('refusing to install', err)
+        self.assertEqual(appimage_provider.list_installed(), [])
+        dl_mock.assert_not_called()
 
 
 class UrlMultiSourceIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
@@ -318,7 +324,7 @@ class UrlMultiSourceIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         self.addCleanup(dl.stop)
 
     def _integrate(self, url):
-        return self.run_cmd(cli.cmd_integrate, [url, '--yes', '--json'])
+        return self.run_cmd(cmd_integrate, [url, '--yes', '--json'])
 
     def _assert_installed(self, out, err, code):
         self.assertEqual(code, 0, err)
@@ -327,7 +333,7 @@ class UrlMultiSourceIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
             os.path.join(self.managed_dir, 'neovim.appimage')))
 
     def _installed_config(self):
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         return Config.get_app_update_config(el)
 
     def _zsync_control(self, target_url):
@@ -477,7 +483,7 @@ class IntegrateProgressTests(InProcessCliMixin, FakeXDGTestCase):
         self.addCleanup(dl.stop)
 
     def _integrate(self, *extra):
-        return self.run_cmd(cli.cmd_integrate,
+        return self.run_cmd(cmd_integrate,
                             [self.URL, '--yes', '--json', *extra])
 
     def _documents(self, out):
@@ -537,7 +543,7 @@ class IntegrateProgressTests(InProcessCliMixin, FakeXDGTestCase):
 
     def test_plain_run_output_is_unchanged(self):
         self._patch_download()
-        out, err, code = self.run_cmd(cli.cmd_integrate, [self.URL, '--yes'])
+        out, err, code = self.run_cmd(cmd_integrate, [self.URL, '--yes'])
         self.assertEqual(code, 0, err)
         self.assertTrue(out.endswith('was integrated successfully\n'))
         for line in out.splitlines():
@@ -567,7 +573,7 @@ class IntegrateProgressTests(InProcessCliMixin, FakeXDGTestCase):
         total = len(self.body)
         self._patch_download(lambda cb: cb(total, total))
         out, err, code = self.run_cmd(
-            cli.cmd_integrate, [url, '--yes', '--json'])
+            cmd_integrate, [url, '--yes', '--json'])
         self.assertEqual(code, 0, err)
         self.assertEqual(self._progress_phases(self._documents(out)),
                          ['downloading', 'verifying', 'installing'])

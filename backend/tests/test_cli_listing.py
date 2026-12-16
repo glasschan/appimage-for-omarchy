@@ -20,7 +20,10 @@ from helpers import FakeXDGTestCase
 from test_icon import build_png, chunk_types
 from test_procs import FakeProbe
 
-from omarchy_appimage import cli, icon, janitor, procs, utils
+from omarchy_appimage import icon, janitor, procs, utils
+from omarchy_appimage.commands.envelope import appimage_provider
+from omarchy_appimage.commands.listing import cmd_list_installed
+from omarchy_appimage.desktop_entry import DesktopEntry
 from omarchy_appimage.ini_config import Config
 from omarchy_appimage.provider import AppImageListElement, InstalledStatus
 
@@ -34,7 +37,7 @@ class RuntimeBlockCliTests(InProcessCliMixin, FakeXDGTestCase):
     def test_envelope_carries_runtime_fuse2(self):
         with mock.patch.object(utils, 'probe_fuse2',
                                return_value='missing'):
-            out, _err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+            out, _err, code = self.run_cmd(cmd_list_installed, ['--json'])
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertEqual(payload['schema_version'], 1)
@@ -45,7 +48,7 @@ class RuntimeBlockCliTests(InProcessCliMixin, FakeXDGTestCase):
         self.install_fake_app('secondapp', 'Second App')
         with mock.patch.object(utils, 'probe_fuse2',
                                return_value='present') as probe:
-            out, _err, code = self.run_cmd(cli.cmd_list_installed,
+            out, _err, code = self.run_cmd(cmd_list_installed,
                                            ['--json'])
         self.assertEqual(code, 0)
         payload = json.loads(out)
@@ -58,7 +61,7 @@ class RuntimeBlockCliTests(InProcessCliMixin, FakeXDGTestCase):
         # present, worst case with 'unknown'
         with mock.patch.object(utils, 'probe_fuse2',
                                side_effect=RuntimeError('boom')):
-            out, _err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+            out, _err, code = self.run_cmd(cmd_list_installed, ['--json'])
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertEqual(payload['runtime'], {'fuse2': 'unknown'})
@@ -77,10 +80,10 @@ class RunningPidsCliTests(InProcessCliMixin, FakeXDGTestCase):
         self.appimage, _desktop, _icon = self.install_fake_app()
 
     def _list_with(self, running, pids_for):
-        with mock.patch.object(cli.appimage_provider, 'is_app_running',
+        with mock.patch.object(appimage_provider, 'is_app_running',
                                return_value=running), \
                 mock.patch.object(procs, 'pids_for', pids_for):
-            out, err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+            out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
         return json.loads(out), err, code
 
     def test_running_row_reports_the_count(self):
@@ -123,9 +126,9 @@ class RunningPidsCliTests(InProcessCliMixin, FakeXDGTestCase):
         second = os.path.join(self.managed_dir, 'secondapp.appimage')
         probe = FakeProbe(processes=[(700, first), (701, second)])
         with mock.patch.object(procs, '_PROBE', probe), \
-                mock.patch.object(cli.appimage_provider, 'is_app_running',
+                mock.patch.object(appimage_provider, 'is_app_running',
                                   return_value=True):
-            out, err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+            out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
         self.assertEqual(code, 0, err)
         apps = json.loads(out)['installed']
         self.assertEqual(len(apps), 2)
@@ -358,6 +361,90 @@ class StaleRecordCliTests(FakeXDGTestCase):
         self.assertIn('stale', self._apps_ini())
 
 
+class RepairEntriesCliTests(FakeXDGTestCase):
+    """--repair-entries is the explicit write path replacing listing-poll
+    repairs: --list-installed stays read-only, and only plugin-owned
+    (apps.ini) desktop entries are repaired."""
+
+    def _install_clobbered(self) -> tuple:
+        appimage, desktop, icon = self.install_fake_app()
+        Path(desktop).write_text('''[Desktop Entry]
+Name=Fake App
+Exec=/tmp/.mount_gone/zcode --no-sandbox
+TryExec=/tmp/.mount_gone/zcode
+Icon=/tmp/.mount_gone/zcode.png
+Type=Application
+Terminal=false
+''')
+        el = AppImageListElement(
+            name='Fake App', description='', provider='AppImage',
+            installed_status=InstalledStatus.INSTALLED,
+            file_path=appimage, desktop_file_path=desktop)
+        Config.set_app_config(el, {
+            'appimage_path': appimage,
+            'desktop_file_path': desktop,
+            'icon_path': icon,
+            'default_exec_arguments': '',
+        })
+        return appimage, desktop, icon
+
+    def test_listing_is_read_only_and_repair_entries_rewrites(self):
+        appimage, desktop, _icon = self._install_clobbered()
+        clobbered = Path(desktop).read_text()
+
+        listed = json.loads(
+            self.run_cli('--list-installed', '--json').stdout)
+        self.assertEqual(len(listed['installed']), 1)
+        self.assertEqual(Path(desktop).read_text(), clobbered)
+
+        result = self.run_cli('--repair-entries', '--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload['schema_version'], 1)
+        self.assertEqual(payload['result'], 'ok')
+        self.assertEqual(payload['repaired'], [desktop])
+
+        entry = DesktopEntry(path=desktop)
+        self.assertEqual(entry.getTryExec(), appimage)
+        self.assertTrue(entry.getExec().startswith(
+            'env DESKTOPINTEGRATION=1 '))
+
+        # a second pass has nothing left to repair, in JSON and plain text
+        again = self.run_cli('--repair-entries', '--json')
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(json.loads(again.stdout)['repaired'], [])
+        plain = self.run_cli('--repair-entries')
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn('No desktop entries needed repair', plain.stdout)
+
+    def test_repair_entries_plain_text_names_the_repaired_entry(self):
+        _appimage, desktop, _icon = self._install_clobbered()
+
+        result = self.run_cli('--repair-entries')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Repaired 1 desktop entry', result.stdout)
+        self.assertIn(desktop, result.stdout)
+
+    def test_foreign_desktop_entry_is_not_repaired(self):
+        # no apps.ini record: a third-party entry is never plugin-owned
+        _appimage, desktop, _icon = self.install_fake_app()
+        Path(desktop).write_text('''[Desktop Entry]
+Name=Someone Else
+Exec=/tmp/.mount_gone/tool
+TryExec=/tmp/.mount_gone/tool
+Type=Application
+Terminal=false
+''')
+        before = Path(desktop).read_text()
+
+        result = self.run_cli('--repair-entries', '--json')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['repaired'], [])
+        self.assertEqual(Path(desktop).read_text(), before)
+
+
 class IconSafeCliTests(InProcessCliMixin, FakeXDGTestCase):
     """`icon_safe` (ticket #62, per-candidate since #63): the listing's
     display gate. The panel must render its built-in glyph unless the
@@ -401,7 +488,7 @@ class IconSafeCliTests(InProcessCliMixin, FakeXDGTestCase):
             {'v': icon.SANITIZER_VERSION, 'at': time.time()}))
 
     def _list(self):
-        out, err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+        out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(len(payload['installed']), 1)
@@ -502,3 +589,59 @@ class IconSafeCliTests(InProcessCliMixin, FakeXDGTestCase):
                                                    'no space')):
             app = self._list()
         self.assertEqual(app['icon_safe'], {'png': True})
+
+
+class ExternalFolderIconSafeCliTests(InProcessCliMixin, FakeXDGTestCase):
+    """An app outside the managed folder loads its icon from ITS OWN
+    `.icons` directory, so the gate must verify that same directory and
+    report its exact base as `icon_base`."""
+
+    def test_external_folder_icon_is_verified_next_to_the_appimage(self):
+        settings_path = os.path.join(
+            self.config_home, 'io.github.glasschan.appimage', 'settings.json')
+        os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+        Path(settings_path).write_text(json.dumps({
+            'manage_files_outside_default_folder': True,
+        }))
+
+        external_dir = os.path.join(self.sandbox, 'external')
+        external_icons = os.path.join(external_dir, '.icons')
+        os.makedirs(external_icons, exist_ok=True)
+        appimage = os.path.join(external_dir, 'tool.appimage')
+        Path(appimage).write_bytes(
+            b'\x7fELF\x02\x01\x01\x00\x41\x49\x02padding')
+        os.chmod(appimage, 0o755)
+        # an unsafe svg next to the external AppImage must stay refused …
+        svg = os.path.join(external_icons, 'tool.svg')
+        Path(svg).write_bytes(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="8" '
+            b'height="8"><script/></svg>')
+        # … even though the managed folder holds a safe icon with the same
+        # stem (the old gate proved the wrong directory and reported it)
+        os.makedirs(os.path.join(self.managed_dir, '.icons'), exist_ok=True)
+        Path(os.path.join(
+            self.managed_dir, '.icons', 'tool.png')).write_bytes(
+                build_png(2, 2))
+
+        os.makedirs(self.applications_dir, exist_ok=True)
+        desktop = os.path.join(self.applications_dir, 'tool.desktop')
+        Path(desktop).write_text(f'''[Desktop Entry]
+Name=External Tool
+Exec=env DESKTOPINTEGRATION=1 {appimage}
+TryExec={appimage}
+Icon={appimage}
+Type=Application
+Terminal=false
+X-AppImage-Version=1.0
+''')
+
+        out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
+
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(len(payload['installed']), 1)
+        app = payload['installed'][0]
+        self.assertEqual(app['path'], appimage)
+        self.assertEqual(app['icon_safe'], {'svg': False})
+        self.assertEqual(app['icon_base'],
+                         os.path.join(external_icons, 'tool'))

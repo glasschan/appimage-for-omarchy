@@ -13,7 +13,8 @@ from unittest import mock
 from helpers import FakeXDGTestCase
 from test_procs import FakeProbe
 
-from omarchy_appimage import cli, procs
+from omarchy_appimage import procs
+from omarchy_appimage.commands.listing import cmd_list_installed
 
 
 class CountingProbe(FakeProbe):
@@ -43,7 +44,7 @@ class SingleScanTests(FakeXDGTestCase):
         from contextlib import redirect_stderr, redirect_stdout
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            code = cli.cmd_list_installed(['--json'])
+            code = cmd_list_installed(['--json'])
         self.assertEqual(code, 0, err.getvalue())
         return json.loads(out.getvalue())
 

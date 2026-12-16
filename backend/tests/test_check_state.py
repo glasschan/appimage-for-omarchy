@@ -16,7 +16,16 @@ from unittest import mock
 
 from helpers import FakeXDGTestCase
 
-from omarchy_appimage import cli, net, settings
+from omarchy_appimage import net, settings
+from omarchy_appimage.commands import checks
+from omarchy_appimage.commands.checks import cmd_fetch_updates, cmd_list_updates
+from omarchy_appimage.commands.envelope import (MAX_PERSISTED_VERSION_CHARS,
+                                                OperationError, UsageError,
+                                                appimage_provider)
+from omarchy_appimage.commands.listing import cmd_list_installed
+from omarchy_appimage.commands.update import cmd_update
+from omarchy_appimage.provider import InternalError
+from omarchy_appimage.updaters import UpdateManagerChecker
 
 
 class CliTestCase(FakeXDGTestCase):
@@ -32,7 +41,7 @@ class CliTestCase(FakeXDGTestCase):
     def setUp(self):
         super().setUp()
         _appimage, _desktop, _icon = self.install_fake_app()
-        self.el = cli.appimage_provider.list_installed()[0]
+        self.el = appimage_provider.list_installed()[0]
 
     def _manager(self, version='v2.0', size=5000, installable=True,
                  available=True):
@@ -47,18 +56,18 @@ class CliTestCase(FakeXDGTestCase):
         return manager
 
     def _with_manager(self, manager):
-        patcher = mock.patch.object(cli.UpdateManagerChecker,
+        patcher = mock.patch.object(UpdateManagerChecker,
                                     'check_url_for_app',
                                     return_value=manager)
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _check(self, cmd=cli.cmd_fetch_updates):
+    def _check(self, cmd=cmd_fetch_updates):
         with mock.patch.object(net, 'check_internet', return_value=True):
             return self.run_cmd(cmd, ['--json'])
 
     def _listing(self):
-        out, err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+        out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
         self.assertEqual(code, 0, err)
         return json.loads(out)['installed'][0]
 
@@ -67,10 +76,10 @@ class CliTestCase(FakeXDGTestCase):
         with redirect_stdout(out), redirect_stderr(err):
             try:
                 code = func(args)
-            except cli.UsageError as e:
+            except UsageError as e:
                 err.write(f'Error: {e}\n')
                 code = 2
-            except (cli.OperationError, cli.InternalError) as e:
+            except (OperationError, InternalError) as e:
                 err.write(f'Error: {e}\n')
                 code = 1
         return out.getvalue(), err.getvalue(), code
@@ -87,7 +96,7 @@ class VerdictRecordTests(CliTestCase):
 
     def test_the_manual_check_writes_the_verdict_the_listing_reports(self):
         self._with_manager(self._manager())
-        _out, err, code = self._check(cli.cmd_list_updates)
+        _out, err, code = self._check(cmd_list_updates)
         self.assertEqual(code, 0, err)
 
         app = self._listing()
@@ -97,7 +106,7 @@ class VerdictRecordTests(CliTestCase):
 
     def test_the_background_check_writes_the_verdict_too(self):
         self._with_manager(self._manager())
-        with mock.patch.object(cli, 'run_command',
+        with mock.patch.object(checks, 'run_command',
                                mock.Mock(return_value=mock.Mock(returncode=0))):
             _out, err, code = self._check()
         self.assertEqual(code, 0, err)
@@ -127,7 +136,7 @@ class VerdictRecordTests(CliTestCase):
 
     def test_a_source_that_cannot_install_reports_its_verdict(self):
         self._with_manager(self._manager(installable=False))
-        _out, err, code = self._check(cli.cmd_list_updates)
+        _out, err, code = self._check(cmd_list_updates)
         self.assertEqual(code, 0, err)
         app = self._listing()
         self.assertTrue(app['pending_update'])
@@ -174,16 +183,16 @@ class VerdictRecordTests(CliTestCase):
         # time — a source naming a pathological "release tag" cannot
         # bloat the state file or the listing (adversarial review, 0.11.0).
         self._with_manager(self._manager(version='v' * 10_000))
-        _out, err, code = self._check(cli.cmd_list_updates)
+        _out, err, code = self._check(cmd_list_updates)
         self.assertEqual(code, 0, err)
 
         stored = settings.load_updates_state()['fakeapp.desktop']
-        self.assertEqual(stored['version'], 'v' * cli.MAX_PERSISTED_VERSION_CHARS)
+        self.assertEqual(stored['version'], 'v' * MAX_PERSISTED_VERSION_CHARS)
 
         app = self._listing()
         self.assertTrue(app['pending_update'])
         self.assertEqual(app['pending_version'],
-                         'v' * cli.MAX_PERSISTED_VERSION_CHARS)
+                         'v' * MAX_PERSISTED_VERSION_CHARS)
 
     def test_a_legacy_record_with_a_long_version_is_capped_on_read(self):
         # a record written before the cap (or hand-edited) is bounded at
@@ -194,7 +203,7 @@ class VerdictRecordTests(CliTestCase):
             'version': 'v' * 10_000, 'path': self.el.file_path}})
         app = self._listing()
         self.assertEqual(app['pending_version'],
-                         'v' * cli.MAX_PERSISTED_VERSION_CHARS)
+                         'v' * MAX_PERSISTED_VERSION_CHARS)
 
 
 class VerdictRetirementTests(CliTestCase):
@@ -208,7 +217,7 @@ class VerdictRetirementTests(CliTestCase):
         # a definite verdict, so nothing is pending any more
         self._with_manager(self._manager(version='v1.0', available=False))
 
-        _out, err, code = self._check(cli.cmd_list_updates)
+        _out, err, code = self._check(cmd_list_updates)
         self.assertEqual(code, 0, err)
         self.assertNotIn('fakeapp.desktop', settings.load_updates_state())
         self.assertFalse(self._listing()['pending_update'])
@@ -252,9 +261,9 @@ class VerdictRetirementTests(CliTestCase):
         new_el = mock.Mock(version='v2.0', size=11,
                            file_path=self.el.file_path,
                            desktop_file_path=self.el.desktop_file_path)
-        with mock.patch.object(cli.appimage_provider, 'update_from_url',
+        with mock.patch.object(appimage_provider, 'update_from_url',
                                return_value=new_el):
-            _out, err, code = self.run_cmd(cli.cmd_update, ['fakeapp', '--yes'])
+            _out, err, code = self.run_cmd(cmd_update, ['fakeapp', '--yes'])
         self.assertEqual(code, 0, err)
 
         self.assertNotIn('fakeapp.desktop', settings.load_updates_state())
@@ -270,7 +279,7 @@ class VerdictRetirementTests(CliTestCase):
             'version': 'v9.0', 'path': self.el.file_path}})
         self._with_manager(self._manager(version='v1.0', available=False))
 
-        out, err, code = self.run_cmd(cli.cmd_update,
+        out, err, code = self.run_cmd(cmd_update,
                                       ['fakeapp', '--yes', '--json'])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['result'], 'up-to-date')
@@ -291,7 +300,7 @@ class AnnouncementOrderTests(CliTestCase):
             seen['state'] = settings.load_updates_state()
             return mock.Mock(returncode=0)
 
-        with mock.patch.object(cli, 'run_command', fake_run_command):
+        with mock.patch.object(checks, 'run_command', fake_run_command):
             out, err, code = self._check()
         self.assertEqual(code, 0, err)
 
@@ -302,7 +311,7 @@ class AnnouncementOrderTests(CliTestCase):
     def test_a_failed_write_announces_nothing(self):
         self._with_manager(self._manager())
         sent = mock.Mock(return_value=mock.Mock(returncode=0))
-        with mock.patch.object(cli, 'run_command', sent), \
+        with mock.patch.object(checks, 'run_command', sent), \
                 mock.patch.object(settings, 'save_updates_state',
                                   side_effect=OSError('disk full')):
             out, err, code = self._check()
@@ -320,7 +329,7 @@ class AnnouncementOrderTests(CliTestCase):
             'version': 'v2.0', 'path': self.el.file_path}})
         self._with_manager(self._manager())
         sent = mock.Mock(return_value=mock.Mock(returncode=0))
-        with mock.patch.object(cli, 'run_command', sent):
+        with mock.patch.object(checks, 'run_command', sent):
             out, err, code = self._check()
         self.assertEqual(code, 0, err)
         self.assertFalse(json.loads(out)['notified'])

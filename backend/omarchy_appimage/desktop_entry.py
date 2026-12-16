@@ -7,9 +7,12 @@
 # when rewriting the file.
 
 import os
+import re
 
 
 MAIN_SECTION = 'Desktop Entry'
+
+_CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 
 class DesktopEntryAction:
@@ -40,8 +43,9 @@ class DesktopEntryAction:
 
 
 def _sanitize(value) -> str:
-    """Desktop files are line-based; values must never contain newlines."""
-    return str(value).replace('\n', ' ').strip()
+    """Desktop files are line-based; keys and values must never contain
+    C0 controls (newlines, CR, tabs, NUL) that could inject lines/keys."""
+    return _CONTROL_RE.sub(' ', str(value)).strip()
 
 
 class DesktopEntry:
@@ -73,14 +77,14 @@ class DesktopEntry:
                 continue
 
             if line.startswith('[') and line.endswith(']'):
-                current = self._section(line[1:-1].strip())
+                current = self._section(_sanitize(line[1:-1]))
                 continue
 
             if '=' not in line:
                 continue
 
             key, _, value = line.partition('=')
-            current[key.strip()] = value.strip()
+            current[_sanitize(key)] = _sanitize(value)
 
     # ------------------------------------------------------------------ get
 
@@ -120,7 +124,7 @@ class DesktopEntry:
     # ------------------------------------------------------------------ set
 
     def set(self, key: str, value):
-        self.main[key] = _sanitize(value)
+        self.main[_sanitize(key)] = _sanitize(value)
 
     @property
     def TryExec(self):
@@ -171,9 +175,9 @@ class DesktopEntry:
     def get_text(self) -> str:
         lines = []
         for section in self.section_order:
-            lines.append(f'[{section}]')
+            lines.append(f'[{_sanitize(section)}]')
             for key, value in self.sections[section].items():
-                lines.append(f'{key}={_sanitize(value)}')
+                lines.append(f'{_sanitize(key)}={_sanitize(value)}')
             lines.append('')
         return '\n'.join(lines).rstrip('\n') + '\n'
 

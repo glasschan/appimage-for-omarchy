@@ -30,7 +30,6 @@ Panel {
 
   property var shell: null
   property var manifest: null
-  property string omarchyPath: Quickshell.env("OMARCHY_PATH")
   readonly property string homeDir: Quickshell.env("HOME") || ""
   // Cache policy: show the cached list immediately and rescan only when the
   // cache is older than this. Refresh always forces one.
@@ -101,21 +100,15 @@ Panel {
   // "Update all" consent card: the click only OPENS it — the batch spawns
   // after the user accepts, and dismissing starts nothing. The apps are
   // pinned at open time, so a refresh cannot rewrite what is consented to.
+  // The accepted id queue lives in Model.state.updateAllQueue and is drained
+  // by Service.qml, so it survives this panel unloading.
   property bool updateAllOpen: false
   property var updateAllApps: []
   readonly property var updateAllSummary: Model.updateAllSummary(root.updateAllApps)
-  // The ids whose background job still has to be spawned.
-  property var updateAllQueue: []
 
   // Current Backend.run context (null while idle); the Process and Timer
   // signal handlers feed it back into lib/Backend.js.
   property var runCtx: null
-
-  // Context for the --update --async spawn (null while idle). It needs its
-  // own Process/Timer pair: through the shared short-call pair, any in-flight
-  // re-list or update check would synthetically fail the click via
-  // callBackend's single flight.
-  property var updateSpawnCtx: null
 
   // ---- python3 dependency (authorized install) ------------------------------
   // The probe settles python presence once per open (and every second while
@@ -143,6 +136,10 @@ Panel {
   // Mirrored from the shared Model store: a JS library has no property
   // notifications, so a subscription copies state into reactive properties.
   property var items: []
+  // Reference of Model.state.items mirrored into `items`; syncFromModel only
+  // reassigns (and thus rebuilds every row delegate) when the store publishes a
+  // new array.
+  property var modelItemsRef: null
   property bool busyList: false
   property bool busyIntegrate: false
   property bool busyPick: false
@@ -185,18 +182,13 @@ Panel {
   // desktop_id whose Remove button is armed for the second click.
   property string confirmRemoveId: ""
 
-  // Settings card: opened by the header gear, mutually exclusive with the
-  // integrate picker. The edit* fields are working copies the card mutates;
-  // Save pushes them key by key through --set-setting and the store is re-read.
+  // Settings card visibility: opened by the header gear, mutually exclusive
+  // with the integrate picker. The cadence working copies and save chain live
+  // in PanelSettings.qml.
   property bool settingsOpen: false
   // Session-only window mode: pinned turns the full-screen overlay into a
   // compact floating window sized to the card (never persisted).
   property bool pinned: false
-  property bool settingsBusy: false
-  property bool editEnabled: true
-  property int editInterval: 360
-  property int editDelay: 5
-  property var pendingSettingKeys: []
 
   // Per-app source editor: one editor at a time, keyed by desktop_id. Field
   // values live as strings ("true"/"false" for bools) so the Save argv can
@@ -206,6 +198,12 @@ Panel {
   property string sourceEditManager: ""
   property var sourceEditValues: ({})
   property bool sourceBusy: false
+  // --get-update-source prefill lifecycle (PanelSourceEditor): loading disables
+  // Save/fields, failure blocks Save so defaults never overwrite stored config.
+  property bool sourceLoading: false
+  property bool sourcePrefillFailed: false
+  // Static-URL source warning shown to the user while composing a source.
+  property string sourceWarning: ""
   // Focus count over EVERY editable text field. PanelKeyCatcher must hand
   // raw keys to whichever field is typing and be blocked while one holds
   // focus: its Keys handler CONSUMES every key it is handed, so an unblocked
@@ -233,6 +231,8 @@ Panel {
   property alias keyCatcherRef: keyCatcher
   property alias pickerCardRef: pickerCard
   property alias listFlickRef: listFlick
+  property alias listColRef: listCol
+  property alias settingsCtlRef: settingsCtl
 
   // Domain controllers (one per feature cluster; state stays on root).
   PanelJobs {
@@ -255,6 +255,10 @@ Panel {
     id: pythonCtl
     panel: root
   }
+  PanelSettings {
+    id: settingsCtl
+    panel: root
+  }
 
 
   readonly property var strings: Model.strings
@@ -270,14 +274,8 @@ Panel {
   // from the manifest's source dir, then the canonical install location.
   // The shell strips __sourceDir from third-party manifests, so the manifest
   // hint is usually absent and the PluginRegistry path is the real source.
-  readonly property var backendCommand: {
-    var configured = Model.state.backendCommand
-    if (configured && configured.length > 0) return configured
-    var sourceDir = manifest && manifest.__sourceDir ? String(manifest.__sourceDir) : ""
-    if (sourceDir === "") sourceDir = homeDir + "/.config/omarchy/plugins/" + moduleName
-    if (sourceDir !== "") return ["python3", sourceDir + "/backend/main.py"]
-    return []
-  }
+  readonly property var backendCommand: Model.backendCommandFor(
+    manifest, moduleName, homeDir, Model.state.backendCommand)
 
   readonly property string subtitleText: {
     var parts = []
@@ -296,25 +294,78 @@ Panel {
 
 
   function syncFromModel() {
-    items = Model.state.items.slice()
+    // The store publishes a new items array only when row-visible data moves
+    // (lib/Model.js mirror contract). Reassigning the same array would force
+    // the Repeater to destroy and recreate every AppRow (and its inline
+    // editor fields) on every status/busy/job tick.
+    var nextItems = Model.state.items
+    if (nextItems !== modelItemsRef) {
+      modelItemsRef = nextItems
+      items = nextItems
+      // Row delegates are rebuilt: their Loader-held fields are destroyed
+      // without delivering activeFocusChanged(false), and a dropdown popup
+      // closes with its row. Reset the keyboard guards so the key catcher
+      // cannot wedge.
+      textFieldFocusCount = 0
+      sourceDropdownOpen = false
+      if (sourceEditId !== "" && !Model.findItem(sourceEditId)) {
+        // Deferred: closeSourceEditor may clear a status through the store,
+        // which re-enters syncFromModel while subscribers are iterating.
+        Qt.callLater(function() {
+          if (root.sourceEditId !== "" && !Model.findItem(root.sourceEditId)) {
+            sourceEditorCtl.closeSourceEditor()
+          }
+        })
+      }
+    }
     // One snapshot of the operation state: the panel and the service read
     // the same shape, so a second surface can never disagree about who
     // owns a run.
     var ops = Model.snapshot()
-    busyList = ops.busy.list
-    busyIntegrate = ops.busy.integrate
-    busyPick = ops.busy.pick
-    busyRemove = ops.busy.remove
-    busyUpdates = ops.busy.updates
+    if (busyList !== ops.busy.list) busyList = ops.busy.list
+    if (busyIntegrate !== ops.busy.integrate) busyIntegrate = ops.busy.integrate
+    if (busyPick !== ops.busy.pick) busyPick = ops.busy.pick
+    if (busyRemove !== ops.busy.remove) busyRemove = ops.busy.remove
+    if (busyUpdates !== ops.busy.updates) busyUpdates = ops.busy.updates
     var mirrors = {}
+    var jobMirrorsChanged = false
     for (var id in Model.state.jobStates) {
-      mirrors[id] = Model.state.jobStates[id].decision
+      var nextDecision = Model.state.jobStates[id].decision
+      mirrors[id] = nextDecision
+      var prevDecision = jobStates[id]
+      // A provisional active decision adopted by Service.qml's Update-all
+      // pump starts a grace window just like a panel-spawned row update, so
+      // an early "no document yet" read cannot wipe the spinner before the
+      // grandchild's first write lands.
+      if (nextDecision && nextDecision.state === "active"
+          && (!prevDecision || prevDecision.state !== "active")
+          && !jobStartGraces[id]) {
+        jobStartGraces[id] = Date.now()
+      }
+      if (jobStates[id] !== mirrors[id]) jobMirrorsChanged = true
     }
-    jobStates = mirrors
-    jobsBusy = Model.anyJobActive()
-    lastError = Model.state.lastError
-    statusText = Model.state.status
-    pendingIds = Model.pendingUpdateIds()
+    for (var oldId in jobStates) {
+      if (mirrors[oldId] === undefined) {
+        jobMirrorsChanged = true
+        break
+      }
+    }
+    if (jobMirrorsChanged) jobStates = mirrors
+    var anyJob = Model.anyJobActive()
+    if (jobsBusy !== anyJob) jobsBusy = anyJob
+    if (lastError !== Model.state.lastError) lastError = Model.state.lastError
+    if (statusText !== Model.state.status) statusText = Model.state.status
+    var nextPending = Model.pendingUpdateIds()
+    var samePending = nextPending.length === pendingIds.length
+    if (samePending) {
+      for (var p = 0; p < nextPending.length; p++) {
+        if (nextPending[p] !== pendingIds[p]) {
+          samePending = false
+          break
+        }
+      }
+    }
+    if (!samePending) pendingIds = nextPending
     // A bar-widget drop waits here for an idle store (see
     // tryConsumePendingDrop): the sync after the last in-flight call
     // lands is the moment the pending preview can start.
@@ -379,6 +430,50 @@ Panel {
     else close()
   }
 
+  // Single Escape route shared by the key catcher and every inline field's
+  // cancel signal: force-quit card > update-all card > preview > picker >
+  // close panel.
+  function routeEscape() {
+    if (root.forceQuitId !== "") root.dismissForceQuit()
+    else if (root.updateAllOpen) root.dismissUpdateAll()
+    else if (root.previewOpen) root.dismissPreview()
+    else if (root.pickerOpen) root.closePicker()
+    else root.requestClose()
+  }
+
+  // Tab traversal rooted at the key catcher. Focusable controls are the
+  // panel-owned fields/buttons with activeFocusOnTab (SafeTextField and
+  // Button.focusable); when none remain, focus returns to the catcher so
+  // Tab is never swallowed without moving anywhere.
+  function traverseFocus(direction) {
+    var forward = direction >= 0
+    var current = root.Window.activeFocusItem
+    var origin = (!current || current === keyCatcher) ? keyCatcher : current
+    var cursor = origin
+    // Skip disabled/hidden entries that still carry activeFocusOnTab.
+    for (var i = 0; i < 128; i++) {
+      var next = cursor.nextItemInFocusChain(forward)
+      if (!next || next === keyCatcher) break
+      if (next === origin) break
+      if (next.enabled !== false && next.visible !== false) {
+        next.forceActiveFocus()
+        return
+      }
+      cursor = next
+    }
+    // Fallback when the native chain has no entry after the catcher: enter at
+    // the header's first (or last) enabled action.
+    if (origin === keyCatcher && cardHeader) {
+      if (forward && cardHeader.focusFirstAction()) return
+      if (!forward) {
+        for (var a = 5; a >= 0; a--) {
+          if (cardHeader.focusAction(a)) return
+        }
+      }
+    }
+    keyCatcher.forceActiveFocus()
+  }
+
   // ---- backend bridge ------------------------------------------------------
 
   function callBackend(args, options, onDone) {
@@ -407,8 +502,9 @@ Panel {
   // `app` is the row this call concerned ({ id, name }) or null: an error
   // about one app must name it, and only that same app's next outcome may
   // replace it.
-  function reportFailure(result, what, app) {
-    var subject = app ? app.id : ""
+  function reportFailure(result, what, app, subjectOverride) {
+    var subject = app ? app.id
+      : (typeof subjectOverride === "string" ? subjectOverride : "")
     var detail = function(message) {
       return app ? Model.appErrorBanner(app.name, message) : message
     }
@@ -428,12 +524,13 @@ Panel {
     }
     if (result.spawnFailed || result.error === "no-backend-command") {
       // A probe-confirmed missing python3 is the install card's job — the
-      // banner would only duplicate it.
+      // banner would only duplicate it. Clear only this action's own error;
+      // an unrelated banner stays put.
       if (result.spawnFailed && root.pythonStateKnown && root.pythonMissing) {
-        Model.clearError()
+        if (subject !== "") Model.noteOutcome(subject)
         return
       }
-      Model.setError(strings.backendMissing)
+      Model.setError(strings.backendMissing, subject)
       return
     }
     // A genuine error document (exit != 0) beats stderr for copy quality;
@@ -452,29 +549,38 @@ Panel {
     Model.setError(detail(strings.backendFailed + " (" + what + ")"), subject)
   }
 
+  // Map a developer-facing parse diagnostic to user-facing copy. Backend
+  // {"result":"error"} documents carry their own user copy and pass through
+  // unchanged.
+  function friendlyParseError(raw) {
+    var text = String(raw || "").trim()
+    if (text === "") return strings.backendFailed
+    if (text === "Empty backend response"
+        || text.indexOf("Backend response") === 0) {
+      return strings.backendFailed
+    }
+    return text
+  }
+
   // Delegating wrappers: the python3 probe/install cluster lives in
   // PanelPython.qml.
   function probePython() { return pythonCtl.probePython() }
-  function handleProbe(exitCode, output) { return pythonCtl.handleProbe(exitCode, output) }
   function installPython() { return pythonCtl.installPython() }
-  function startPythonInstall() { return pythonCtl.startPythonInstall() }
   function stopPythonRecovery() { return pythonCtl.stopRecoveryPoll() }
 
   function refresh() {
-    if (Model.state.busy.list) return
+    if (Model.snapshot().busy.list) return
     if (Model.state.mockMode) return
     // Probe-confirmed missing python3: every call would just spawn-fail;
     // the install card owns the screen until the user authorizes Python.
     // The card's success path clears pythonMissing before refreshing.
     if (root.pythonStateKnown && root.pythonMissing) return
     if (backendCommand.length === 0) {
-      Model.setError(strings.backendMissing)
-      syncFromModel()
+      Model.setError(strings.backendMissing, "list")
       return
     }
     var refreshStartedMs = Date.now()
     Model.setBusy("list", true)
-    syncFromModel()
     callBackend(["--list-installed", "--json"], null, function(result) {
       Model.setBusy("list", false)
       if (result.ok) {
@@ -484,14 +590,16 @@ Panel {
           // failure banner; clearing here would erase it before it paints.
           var settled = Model.setItems(
                 parsed.items, parsed.runtime, refreshStartedMs)
-          if (settled !== true) Model.clearError()
+          // Only a success that clears the list's OWN prior error may clear
+          // the banner; errors left by another action stay until dismissed
+          // or their own next outcome.
+          if (settled !== true) Model.noteOutcome("list")
         } else {
-          Model.setError(parsed.error)
+          Model.setError(friendlyParseError(parsed.error), "list")
         }
       } else {
-        reportFailure(result, "list")
+        reportFailure(result, "list", null, "list")
       }
-      syncFromModel()
       // The row set may have changed (first-ever open, post-install):
       // adopt the job documents for whatever is installed now.
       refreshJobStates()
@@ -555,9 +663,8 @@ Panel {
     }
     confirmRemoveId = ""
     confirmResetTimer.stop()
-    if (Model.state.busy.remove) return
+    if (Model.snapshot().busy.remove) return
     Model.setBusy("remove", true)
-    syncFromModel()
     callBackend(["--remove", item.id, "--yes", "--json"], null, function(result) {
       Model.setBusy("remove", false)
       if (result.ok) {
@@ -571,7 +678,6 @@ Panel {
       } else {
         reportFailure(result, "remove", item)
       }
-      syncFromModel()
       refresh()
     })
   }
@@ -582,16 +688,14 @@ Panel {
   function integratePath(path) {
     var trimmed = String(path || "").trim()
     if (trimmed === "") return
-    if (Model.state.busy.integrate) return
+    if (Model.snapshot().busy.integrate) return
     if (backendCommand.length === 0) {
       Model.setError(strings.backendMissing)
-      syncFromModel()
       return
     }
     Model.clearError()
     Model.setBusy("integrate", true)
     Model.setStatus(strings.integrateWorking)
-    syncFromModel()
     // A GitHub release URL install downloads the whole AppImage first;
     // give it the long transfer budget. Local paths keep the fast extract
     // budget. Only the URL run streams progress documents (the backend's
@@ -616,14 +720,15 @@ Panel {
         } else if (action.result === "already-integrated") {
           Model.setStatus(strings.statusAlreadyIntegrated)
         } else {
-          Model.setError(action.error !== "" ? action.error : strings.backendFailed)
+          Model.setError(action.error !== ""
+            ? friendlyParseError(action.error) : strings.backendFailed)
         }
       } else {
         reportFailure(result, "integrate")
       }
-      syncFromModel()
       pickerOpen = false
       pickerPath = ""
+      textFieldFocusCount = 0
       refresh()
     })
   }
@@ -635,7 +740,6 @@ Panel {
     if (Model.state.mockMode) return
     if (backendCommand.length === 0) {
       Model.setError(strings.backendMissing)
-      syncFromModel()
       return
     }
     // Single flight with the background service — a sweep that started in
@@ -643,7 +747,6 @@ Panel {
     if (!Model.claimUpdateCheck("panel")) return
     Model.clearError()
     Model.setStatus(strings.checkingUpdates)
-    syncFromModel()
     callBackend(["--list-updates", "--json"], { timeoutMs: checkTimeoutMs }, function(result) {
       Model.releaseUpdateCheck("panel")
       if (result.ok) {
@@ -654,12 +757,11 @@ Panel {
             ? Model.formatCount(parsed.updates.length, strings.updatesAvailable)
             : strings.updatesNone)
         } else {
-          Model.setError(parsed.error)
+          Model.setError(friendlyParseError(parsed.error))
         }
       } else {
         reportFailure(result, "list-updates")
       }
-      syncFromModel()
     })
   }
 
@@ -671,17 +773,12 @@ Panel {
   function requestUpdateAll() { return updatesCtl.requestUpdateAll() }
   function dismissUpdateAll() { return updatesCtl.dismissUpdateAll() }
   function confirmUpdateAll() { return updatesCtl.confirmUpdateAll() }
-  function pumpUpdateAll() { return updatesCtl.pumpUpdateAll() }
-  function updateItem(item, killRunning) { return updatesCtl.updateItem(item, killRunning) }
 
   // Delegating wrappers: the background-job cluster lives in PanelJobs.qml.
   function jobActive(id) { return jobs.jobActive(id) }
   function refreshJobStates() { return jobs.refreshJobStates() }
   function queueJobRead(id) { return jobs.queueJobRead(id) }
   function pumpJobReads() { return jobs.pumpJobReads() }
-  function idleParsed() { return jobs.idleParsed() }
-  function adoptJob(id, parsed) { return jobs.adoptJob(id, parsed) }
-  function surfaceJobOutcome(id, parsed, consumed) { return jobs.surfaceJobOutcome(id, parsed, consumed) }
   function jobProgressLabel(id) { return jobs.jobProgressLabel(id) }
 
   // ---- settings card ----------------------------------------------------------
@@ -695,96 +792,19 @@ Panel {
     // A browse in flight keeps the picker card (closePicker guards it);
     // opening settings under it would recreate the width/focus fight the
     // cards' mutual exclusion exists to prevent.
-    if (Model.state.busy.pick) return
+    if (Model.snapshot().busy.pick) return
     closePicker()
     settingsOpen = true
-    mirrorEditFields()
-    loadSettingsCard()
-  }
-
-  // Pour the store's settings into the card's working copies.
-  function mirrorEditFields() {
-    editEnabled = Model.state.settings.enabled
-    editInterval = Model.state.settings.intervalMinutes
-    editDelay = Model.state.settings.delayMinutes
-  }
-
-  // Re-read --settings from the backend so the card shows truth (opening
-  // the card, and the tail of saveSettings, both land here).
-  function loadSettingsCard() {
-    if (backendCommand.length === 0 || settingsBusy) return
-    settingsBusy = true
-    syncFromModel()
-    callBackend(["--settings", "--json"], null, function(result) {
-      settingsBusy = false
-      if (result.ok) {
-        var parsed = Model.parseSettingsJson(result.stdout)
-        if (parsed.ok) {
-          Model.applySettings(parsed.settings)
-        } else {
-          Model.setError(parsed.error)
-        }
-      } else {
-        reportFailure(result, "settings")
-      }
-      mirrorEditFields()
-      syncFromModel()
-    })
-  }
-
-  // Save the cadence: one --set-setting per changed key, then re-read the
-  // document so the card (and the service, via the settingsRevision bump)
-  // converges on what the backend actually stored.
-  function saveSettings() {
-    if (settingsBusy) return
-    var queue = []
-    if (editEnabled !== Model.state.settings.enabled)
-      queue.push("update_check_enabled=" + (editEnabled ? "true" : "false"))
-    if (Math.max(15, editInterval) !== Model.state.settings.intervalMinutes)
-      queue.push("update_check_interval_minutes=" + Math.max(15, editInterval))
-    if (Math.max(0, editDelay) !== Model.state.settings.delayMinutes)
-      queue.push("update_check_delay_minutes=" + Math.max(0, editDelay))
-    if (queue.length === 0) {
-      Model.setStatus(strings.settingsSaved)
-      syncFromModel()
-      return
-    }
-    settingsBusy = true
-    pendingSettingKeys = queue
-    runNextSettingSave()
-  }
-
-  function runNextSettingSave() {
-    if (!settingsBusy) return
-    if (pendingSettingKeys.length === 0) {
-      pendingSettingKeys = []
-      settingsBusy = false
-      loadSettingsCard()
-      Model.setStatus(strings.settingsSaved)
-      syncFromModel()
-      return
-    }
-    var kv = pendingSettingKeys.shift()
-    callBackend(["--set-setting", kv, "--json"], null, function(result) {
-      if (!result.ok) {
-        // Abort the chain on failure; the reload keeps the card honest
-        // about what actually stuck.
-        pendingSettingKeys = []
-        settingsBusy = false
-        reportFailure(result, "set-setting")
-        loadSettingsCard()
-        return
-      }
-      runNextSettingSave()
-    })
+    settingsCtl.mirrorEditFields()
+    settingsCtl.loadSettingsCard()
   }
 
   // Delegating wrappers: the per-app source editor lives in
   // PanelSourceEditor.qml.
   function openSourceEditor(item) { return sourceEditorCtl.openSourceEditor(item) }
   function closeSourceEditor() { return sourceEditorCtl.closeSourceEditor() }
-  function rebuildSourceEditValues() { return sourceEditorCtl.rebuildSourceEditValues() }
   function setSourceValue(key, value) { return sourceEditorCtl.setSourceValue(key, value) }
+  function selectSourceManager(value) { return sourceEditorCtl.selectManager(value) }
   function saveSource() { return sourceEditorCtl.saveSource() }
   function unsetSource() { return sourceEditorCtl.unsetSource() }
 
@@ -792,16 +812,12 @@ Panel {
   // PanelIntegrate.qml.
   function openPicker() { return integrateCtl.openPicker() }
   function closePicker() { return integrateCtl.closePicker() }
-  function clearPreview() { return integrateCtl.clearPreview() }
   function requestPreview(path) { return integrateCtl.requestPreview(path) }
   function confirmPreview() { return integrateCtl.confirmPreview() }
   function dismissPreview() { return integrateCtl.dismissPreview() }
   function previewAppLine() { return integrateCtl.previewAppLine() }
   function previewDestinationLine() { return integrateCtl.previewDestinationLine() }
   function browseForFile() { return integrateCtl.browseForFile() }
-  function focusPickerField() { return integrateCtl.focusPickerField() }
-  function dropBusy() { return integrateCtl.dropBusy() }
-  function seedDropPreview(path, ignored) { return integrateCtl.seedDropPreview(path, ignored) }
   function handleDropUris(uris) { return integrateCtl.handleDropUris(uris) }
   function readDropPayload(payloadJson) { return integrateCtl.readDropPayload(payloadJson) }
   function tryConsumePendingDrop() { return integrateCtl.tryConsumePendingDrop() }
@@ -816,7 +832,8 @@ Panel {
   // later.
   function dismissNotices() {
     statusTimer.stop()
-    if (Model.state.status === "" && Model.state.lastError === "") return
+    var snap = Model.snapshot()
+    if (snap.status === "" && snap.lastError === "") return
     Model.clearStatus()
     Model.clearError()
   }
@@ -847,7 +864,7 @@ Panel {
     // releaseOrphanedRuns(). Any notice the visit still showed is dropped
     // FIRST, so only the interruption explanation can survive the reload.
     dismissNotices()
-    if (Model.state.busy.integrate) {
+    if (Model.snapshot().busy.integrate) {
       Model.setError(strings.integrateInterrupted)
     }
     if (unsubscribe) unsubscribe()
@@ -875,7 +892,6 @@ Panel {
       // no listing can observe the launch, so letting the next open's
       // refresh judge it would raise a false "did not start." banner.
       Model.dropLaunchVerdict()
-      syncFromModel()
     }
   }
 
@@ -934,7 +950,7 @@ Panel {
     repeat: true
     running: root.opened && !root.busyList && !root.busyIntegrate && !root.busyRemove
       && !root.busyUpdates && !root.busyPick && !root.jobsBusy
-      && !root.settingsBusy && !root.sourceBusy
+      && !settingsCtl.settingsBusy && !root.sourceBusy
     onTriggered: root.refresh()
   }
 
@@ -945,10 +961,7 @@ Panel {
     id: statusTimer
     interval: root.statusTimeoutMs
     repeat: false
-    onTriggered: {
-      Model.clearStatus()
-      root.syncFromModel()
-    }
+    onTriggered: Model.clearStatus()
   }
 
   IpcHandler {
@@ -1036,33 +1049,41 @@ Panel {
         // Inline editors need raw keys while they hold focus (same pattern
         // as the weather panel's inline editor): the picker's path field,
         // the source editor's dynamic fields (tracked by focus count —
-        // moving between them fires leave/gain out of order), the
-        // NumberFields' inner SpinBox editors, and the per-row manager
-        // dropdown's popup — root.sourceDropdownOpen mirrors its popupOpen
-        // because the popup list is not in this panel's item tree.
+        // moving between them fires leave/gain out of order), the settings
+        // cadence fields, and the per-row manager dropdown's popup —
+        // root.sourceDropdownOpen mirrors its popupOpen because the popup
+        // list is not in this panel's item tree.
         blocked: root.formEditing
-        // The confirm step owns Escape first: Esc dismisses the preview
-        // back to the picker with zero side effects; a second Esc (no
-        // preview showing) closes the panel as before. The force-quit
-        // card outranks both: Esc cancels it, nothing runs. The
-        // "Update all" card is modal in the same way: Esc dismisses it
-        // and no job is spawned.
-        onCloseRequested: {
-          if (root.forceQuitId !== "") root.dismissForceQuit()
-          else if (root.updateAllOpen) root.dismissUpdateAll()
-          else if (root.previewOpen) root.dismissPreview()
-          else root.requestClose()
-        }
+        // Shared Escape order: force-quit card > update-all card > preview >
+        // picker > close panel.
+        onCloseRequested: root.routeEscape()
+        // Tab traversal: never swallow Tab without moving focus.
+        onTabRequested: function(direction) { root.traverseFocus(direction) }
         // Enter on the catcher confirms the shown preview (while the path
         // field holds focus, its own Enter reaches requestPreview through
         // SafeTextField.accepted instead). Confirm on the force-quit card
         // wins over a preview: that card is the later, blocking decision.
         // The "Update all" card is blocking in the same way: Enter starts
-        // the batch the card names.
+        // the batch the card names. Disabled consent confirmations refuse
+        // without dismissing the card.
         onActivateRequested: {
-          if (root.forceQuitId !== "") root.confirmForceQuit()
-          else if (root.updateAllOpen) root.confirmUpdateAll()
-          else if (root.previewOpen) root.confirmPreview()
+          if (root.forceQuitId !== "") {
+            // Same predicate as ForceQuitCard's confirm button.
+            if (root.jobActive(root.forceQuitId)) {
+              Model.setTransientStatus(root.strings.operationBusy)
+              return
+            }
+            root.confirmForceQuit()
+          } else if (root.updateAllOpen) {
+            // Same predicate as UpdateAllCard's confirmEnabled binding.
+            if (root.pendingIds.length === 0) {
+              Model.setTransientStatus(root.strings.operationBusy)
+              return
+            }
+            root.confirmUpdateAll()
+          } else if (root.previewOpen) {
+            root.confirmPreview()
+          }
         }
         onTextKey: function(t) {
           // Behind the confirm card the single-letter shortcuts would fire
@@ -1131,6 +1152,7 @@ Panel {
 
               Text {
                 text: root.lastError !== "" ? root.lastError : root.statusText
+                textFormat: Text.PlainText
                 color: root.lastError !== "" ? root.urgent : Color.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
@@ -1142,12 +1164,14 @@ Panel {
               Button {
                 id: dismissButton
                 text: root.strings.dismiss
+                focusable: true
                 anchors.verticalCenter: parent.verticalCenter
                 foreground: root.foreground
                 accent: Color.accent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.caption
                 implicitHeight: root.controlHeight
+                Accessible.name: root.strings.dismiss
                 onClicked: {
                   Model.clearError()
                   Model.clearStatus()
@@ -1243,6 +1267,7 @@ Panel {
             }
             onPreviewConfirmed: root.confirmPreview()
             onPreviewDismissed: root.dismissPreview()
+            onCancelRequested: root.routeEscape()
             onFieldFocusChanged: function(delta) {
               root.textFieldFocusCount = delta > 0
                 ? root.textFieldFocusCount + delta
@@ -1254,15 +1279,20 @@ Panel {
           SettingsCard {
             id: settingsCard
             settingsOpen: root.settingsOpen
-            settingsBusy: root.settingsBusy
-            editEnabled: root.editEnabled
+            settingsBusy: settingsCtl.settingsBusy
+            editEnabled: settingsCtl.editEnabled
+            editInterval: settingsCtl.editInterval
+            editDelay: settingsCtl.editDelay
             strings: root.strings
             foreground: root.foreground
             dim: root.dim
             fontFamily: root.fontFamily
             controlHeight: root.controlHeight
-            onEnableToggled: root.editEnabled = !root.editEnabled
-            onSaveRequested: root.saveSettings()
+            onEnableToggled: settingsCtl.editEnabled = !settingsCtl.editEnabled
+            onIntervalModified: function(value) { settingsCtl.editInterval = value }
+            onDelayModified: function(value) { settingsCtl.editDelay = value }
+            onSaveRequested: settingsCtl.saveSettings()
+            onCancelRequested: root.routeEscape()
           }
 
           // ---- Body: loading / list / empty ------------------------------
@@ -1354,6 +1384,9 @@ Panel {
                     sourceEditManager: root.sourceEditManager
                     sourceEditValues: root.sourceEditValues
                     sourceBusy: root.sourceBusy
+                    sourceLoading: root.sourceLoading
+                    sourcePrefillFailed: root.sourcePrefillFailed
+                    sourceWarning: root.sourceWarning
                     managerOptions: root.managerOptions
                     strings: root.strings
                     foreground: root.foreground
@@ -1367,12 +1400,12 @@ Panel {
                     onSourceEditRequested: root.openSourceEditor(modelData)
                     onSourceSaveRequested: root.saveSource()
                     onSourceUnsetRequested: root.unsetSource()
+                    onSourceCancelRequested: root.routeEscape()
                     onSourceValueChanged: function(key, value) {
                       root.setSourceValue(key, value)
                     }
                     onManagerSelected: function(value) {
-                      root.sourceEditManager = value
-                      root.rebuildSourceEditValues()
+                      root.selectSourceManager(value)
                     }
                     onPopupOpenChanged: function(open) {
                       root.sourceDropdownOpen = open
@@ -1454,8 +1487,12 @@ Panel {
   // mirrored by syncFromModel — this observer is the panel's one hook on
   // it. A fresh status (with no error showing) arms the auto-hide window;
   // the status emptying again or an error taking over the banner stops it.
-  onStatusTextChanged: {
+  // Re-evaluated on lastError changes too: clearing an error while a status
+  // was already showing must arm the timer again instead of sticking.
+  function syncStatusTimer() {
     if (root.statusText !== "" && root.lastError === "") statusTimer.restart()
     else statusTimer.stop()
   }
+  onStatusTextChanged: root.syncStatusTimer()
+  onLastErrorChanged: root.syncStatusTimer()
 }

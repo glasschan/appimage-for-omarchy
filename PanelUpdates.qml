@@ -4,15 +4,21 @@ import "lib/Backend.js" as Backend
 import "lib/JobDocs.js" as JobDocs
 
 // Update controller for Panel.qml: the row Update flow, the force-quit consent
-// card and the "Update all" batch. Non-visual wiring; the consent-card state and
-// the spawn context stay on the panel. The spawn runs on the DEDICATED
-// Process/Timer pair owned here, because the shared short-call pair would let an
-// in-flight re-list or update check synthetically fail the click.
+// card and the "Update all" consent hand-off. Non-visual wiring; the consent
+// card state stays on the panel and the durable "Update all" queue lives in the
+// engine-wide Model store, drained by Service.qml's single pump. The single-row
+// spawn runs on the DEDICATED Process/Timer pair owned here, because the shared
+// short-call pair would let an in-flight re-list or update check synthetically
+// fail the click.
 Item {
   id: updatesCtl
 
   // The owning panel (untyped on purpose: no import cycle).
   property var panel
+
+  // Context for the in-flight single-row --update --async spawn (null while
+  // idle), fed back by the dedicated Process/Timer pair below.
+  property var spawnCtx: null
 
   // One-click update. The click only spawns: `--update --async` answers
   // job-started (exit 0) or an error document (exit 1) within milliseconds, and
@@ -23,7 +29,7 @@ Item {
   // nothing to do with; stale-but-not-running is caught by the backend.
   function requestUpdate(item) {
     if (!item || item.id === "") return
-    if (panel.jobActive(item.id)) return
+    if (panel.modelApi.jobActive(item.id)) return
     if (item.running === true) {
       // Only one consent card at a time: the row's force-quit card replaces
       // the batch card and the other way round.
@@ -48,6 +54,12 @@ Item {
     var id = panel.forceQuitId
     var name = panel.forceQuitName
     if (id === "") return
+    // Same enablement predicate as the card's confirm button: never dismiss
+    // the card and then silently do nothing when a job is already active.
+    if (panel.modelApi.jobActive(id)) {
+      panel.modelApi.setTransientStatus(panel.strings.operationBusy)
+      return
+    }
     dismissForceQuit()
     updateItem({ id: id, name: name }, true)
   }
@@ -80,7 +92,7 @@ Item {
   function dismissUpdateAll() {
     panel.updateAllOpen = false
     panel.updateAllApps = []
-    panel.updateAllQueue = []
+    panel.modelApi.updateAllQueueClear()
   }
 
   // Accept: one background job per app through --update --async. The consent
@@ -88,67 +100,45 @@ Item {
   // backend's per-app claim still refuses a second update of the same app.
   function confirmUpdateAll() {
     if (!panel.updateAllOpen) return
+    // Same predicate as the card's confirmEnabled binding: no pending apps
+    // means the confirm is disabled; refuse without dismissing the card.
+    if (panel.modelApi.pendingUpdateIds().length === 0) {
+      panel.modelApi.setTransientStatus(panel.strings.operationBusy)
+      return
+    }
     var apps = panel.updateAllApps
     panel.updateAllOpen = false
     panel.updateAllApps = []
-    var queue = []
-    for (var i = 0; i < apps.length; i++) queue.push(apps[i].id)
-    panel.updateAllQueue = queue
-    pumpUpdateAll()
-  }
-
-  // The spawn pair is one-at-a-time, so the queue advances when a spawn
-  // finishes (updateItem pumps the queue on every exit path). An app that
-  // left the store in the meantime is skipped — the backend refuses an
-  // update that does not exist anyway.
-  function pumpUpdateAll() {
-    if (panel.updateAllQueue.length === 0) return
-    if (panel.updateSpawnCtx && panel.updateSpawnCtx.active === true) return
-    var id = String(panel.updateAllQueue.shift())
-    var item = panel.modelApi.findItem(id)
-    if (!item) {
-      pumpUpdateAll()
-      return
-    }
-    updateItem(item, true)
+    var ids = []
+    for (var i = 0; i < apps.length; i++) ids.push(apps[i].id)
+    // Durable: the queue lives in the engine-wide store and Service.qml (which
+    // outlives this panel) drains it one spawn at a time, so closing the panel
+    // right after confirming cannot lose the remaining apps.
+    panel.modelApi.updateAllQueueAppend(ids)
   }
 
   function updateItem(item, killRunning) {
-    // Every exit path pumps the "Update all" queue, so a refused spawn must
-    // not stall the apps behind it.
-    if (!item || item.id === "") {
-      pumpUpdateAll()
-      return
-    }
+    if (!item || item.id === "") return
     // Per-app single flight: a row with an active job refuses here (the
     // button is disabled too; the backend refuses a second job regardless).
-    if (panel.jobActive(item.id)) {
-      pumpUpdateAll()
-      return
-    }
+    if (panel.modelApi.jobActive(item.id)) return
     if (panel.backendCommand.length === 0) {
       panel.modelApi.setError(panel.strings.backendMissing)
-      panel.syncFromModel()
-      pumpUpdateAll()
       return
     }
     // Single flight on the spawn pair itself: a second --update --async while
-    // one spawn is still answering would overwrite updateSpawnCtx and misroute
+    // one spawn is still answering would overwrite spawnCtx and misroute
     // the first reply.
-    if (panel.updateSpawnCtx && panel.updateSpawnCtx.active === true) {
-      pumpUpdateAll()
-      return
-    }
+    if (spawnCtx && spawnCtx.active === true) return
     panel.modelApi.clearError()
     panel.modelApi.setStatus(panel.modelApi.formatCount(item.name, panel.strings.updating))
-    panel.syncFromModel()
     var args = ["--update", item.id, "--yes", "--json", "--async"]
     if (killRunning === true) args.push("--kill-running")
     // Default watchdog on purpose: this call is over in milliseconds.
     var ctx = Backend.run(updateSpawnProc, updateSpawnTimer, panel.backendCommand,
         args, {},
         function(result) {
-      panel.updateSpawnCtx = null
+      updatesCtl.spawnCtx = null
       if (result.ok) {
         var doc = Backend.parseJson(result.stdout)
         if (doc && doc.result === "job-started") {
@@ -169,19 +159,15 @@ Item {
         // surfaces verbatim.
         panel.reportFailure(result, "update", item)
       }
-      panel.syncFromModel()
       // Converge the row with whatever its job document says now; in the
       // refusal case the already-running job's document is what the row should
       // show.
       panel.queueJobRead(item.id)
       panel.pumpJobReads()
-      // The spawn pair is free again: the next pending app of an "Update all"
-      // batch may start.
-      pumpUpdateAll()
     })
     // A synchronous onDone (no-backend-command) has already finished; ctx.active
     // is false then, the ctx stays null.
-    panel.updateSpawnCtx = ctx && ctx.active ? ctx : null
+    spawnCtx = ctx && ctx.active ? ctx : null
   }
 
   // Dedicated spawn pair for --update --async: the click must never queue
@@ -195,24 +181,24 @@ Item {
       id: updateSpawnStdout
       waitForEnd: true
       // streamed producer-side bound (see Backend.feedStream)
-      onRead: function(data) { Backend.feedStream(panel.updateSpawnCtx, "stdout", data) }
+      onRead: function(data) { Backend.feedStream(updatesCtl.spawnCtx, "stdout", data) }
     }
     stderr: StdioCollector {
       id: updateSpawnStderr
       waitForEnd: true
-      onRead: function(data) { Backend.feedStream(panel.updateSpawnCtx, "stderr", data) }
+      onRead: function(data) { Backend.feedStream(updatesCtl.spawnCtx, "stderr", data) }
     }
     // Proof of spawn: separates "python3 missing" (never started) from
     // "ran and failed" in the failure reporting.
-    onStarted: Backend.markStarted(panel.updateSpawnCtx)
+    onStarted: Backend.markStarted(updatesCtl.spawnCtx)
     onExited: function(exitCode) {
-      Backend.handleExit(panel.updateSpawnCtx, exitCode, updateSpawnStdout.text, updateSpawnStderr.text)
+      Backend.handleExit(updatesCtl.spawnCtx, exitCode, updateSpawnStdout.text, updateSpawnStderr.text)
     }
   }
 
   Timer {
     id: updateSpawnTimer
     repeat: false
-    onTriggered: Backend.handleTimeout(panel.updateSpawnCtx)
+    onTriggered: Backend.handleTimeout(updatesCtl.spawnCtx)
   }
 }

@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell.Io
+import "lib/ThemeIconCache.js" as ThemeIconCache
 
 // Tabler icon (icons/<name>.svg, MIT, see icons/LICENSE-TABLER.md) drawn in
 // any theme color.
@@ -10,6 +11,11 @@ import Quickshell.Io
 // is swapped for `color`, and the result is fed to a plain Image as a utf8
 // data URL. The icon stays vector until rasterization at `size * sourceScale`
 // and re-tints whenever the bound color changes.
+//
+// MF15: the raw SVG text is cached engine-wide by icon name in
+// lib/ThemeIconCache.js, and the generated data URL is memoized per
+// (name, color, strokeWidth). Only the first ThemeIcon for a name touches
+// FileView at all; later instances (and every hover/recolor) are cache hits.
 //
 // `strokeWidth` optionally overrides the SVG's stroke-width (tabler ships 2 on
 // a 24-unit canvas); 1.5 to 1.75 reads better below ~20px.
@@ -27,12 +33,21 @@ Item {
   // Rasterization scale over the painted size.
   property real sourceScale: 2
 
+  // Raw SVG text (empty until the first read).
+  property string svgText: ""
+
+  // Set only while a cache miss needs the FileView; a cache hit leaves path
+  // empty so no per-instance blocking read happens.
+  property bool _needsRead: false
+
   implicitWidth: size
   implicitHeight: size
 
   FileView {
     id: file
-    path: Qt.resolvedUrl("icons/" + root.name + ".svg")
+    path: root._needsRead
+      ? Qt.resolvedUrl("icons/" + root.name + ".svg")
+      : ""
     // Synchronous first read: the bar widget loads at login and must not flash
     // an empty slot while a tiny file loads.
     blockLoading: true
@@ -40,23 +55,37 @@ Item {
     printErrors: false
   }
 
-  // Raw SVG text (empty until the first read).
-  property string svgText: ""
-
+  // Public reload(): force a fresh FileView read for this icon, updating the
+  // shared cache (and invalidating its data URLs). Normal construction and
+  // name changes use the engine-wide cache instead.
   function reload() {
-    svgText = file.text()
+    loadSvg(true)
   }
 
-  onNameChanged: reload()
-  Component.onCompleted: reload()
+  function loadSvg(force) {
+    var iconName = String(root.name || "")
+    if (!force) {
+      var cached = ThemeIconCache.svgFor(iconName)
+      if (cached !== null) {
+        svgText = cached
+        _needsRead = false
+        return
+      }
+    }
+    _needsRead = true
+    var raw = file.text()
+    ThemeIconCache.putSvg(iconName, raw)
+    svgText = raw
+    _needsRead = false
+  }
+
+  onNameChanged: loadSvg(false)
+  Component.onCompleted: loadSvg(false)
 
   readonly property string iconSource: {
+    // svgText is the binding's completion signal; the cache owns the encode.
     if (svgText === "") return ""
-    var svg = svgText.replace(/currentColor/g, String(root.color))
-    if (root.strokeWidth > 0) {
-      svg = svg.replace(/stroke-width="[0-9.]+"/g, 'stroke-width="' + root.strokeWidth + '"')
-    }
-    return "data:image/svg+xml;utf8," + encodeURIComponent(svg)
+    return ThemeIconCache.iconSource(root.name, root.color, root.strokeWidth)
   }
 
   Image {

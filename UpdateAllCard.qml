@@ -20,6 +20,10 @@ BorderSurface {
   // can outlive a slow spawn, so never stack a second job for an app that is
   // already updating.
   property bool confirmEnabled: false
+  // MF9: the apps list is bounded to this many wrapped lines and elided, so a
+  // long batch can never push the process line, Confirm, or Cancel off-card.
+  // Additive (default 2); raise it to show more names.
+  property int maxAppsLines: 2
   property var strings
   property color foreground
   property color dim
@@ -29,6 +33,24 @@ BorderSurface {
 
   signal confirmed()
   signal dismissed()
+
+  // Keyboard focus API for Panel.qml's focus chain (new, additive):
+  //   focusable: true means this card participates in traversal.
+  //   focusAction(index) focuses 0=Confirm, 1=Cancel; returns false when
+  //   that button is disabled (Confirm is gated by confirmEnabled).
+  //   focusDefaultAction() focuses Confirm when enabled, else Cancel.
+  property bool focusable: true
+
+  function focusAction(index) {
+    var target = index === 0 ? confirmButton : index === 1 ? cancelButton : null
+    if (!target || !target.enabled) return false
+    target.forceActiveFocus()
+    return true
+  }
+
+  function focusDefaultAction() {
+    return focusAction(0) || focusAction(1)
+  }
 
   width: parent.width
   visible: updateAllOpen
@@ -45,6 +67,7 @@ BorderSurface {
 
     Text {
       text: updateAllCard.strings.updateAllTitle
+      textFormat: Text.PlainText
       color: updateAllCard.foreground
       font.family: updateAllCard.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -60,6 +83,8 @@ BorderSurface {
       font.family: updateAllCard.fontFamily
       font.pixelSize: Style.font.bodySmall
       wrapMode: Text.WordWrap
+      maximumLineCount: updateAllCard.maxAppsLines
+      elide: Text.ElideRight
       width: parent.width
     }
 
@@ -77,29 +102,40 @@ BorderSurface {
       spacing: Style.spacing.xs
 
       Button {
+        id: confirmButton
         text: updateAllCard.strings.updateAllConfirm
         enabled: updateAllCard.confirmEnabled
+        focusable: true
         foreground: updateAllCard.foreground
         accent: updateAllCard.urgent
         fontFamily: updateAllCard.fontFamily
         fontSize: Style.font.bodySmall
         implicitHeight: updateAllCard.controlHeight
+        Accessible.role: Accessible.Button
+        Accessible.name: updateAllCard.strings.updateAllConfirm
+        Accessible.focusable: true
         onClicked: updateAllCard.confirmed()
       }
 
       Button {
+        id: cancelButton
         text: updateAllCard.strings.pickerCancel
+        focusable: true
         foreground: updateAllCard.foreground
         accent: Color.accent
         fontFamily: updateAllCard.fontFamily
         fontSize: Style.font.bodySmall
         implicitHeight: updateAllCard.controlHeight
+        Accessible.role: Accessible.Button
+        Accessible.name: updateAllCard.strings.pickerCancel
+        Accessible.focusable: true
         onClicked: updateAllCard.dismissed()
       }
     }
 
     Text {
       text: updateAllCard.strings.updateAllKeysHint
+      textFormat: Text.PlainText
       color: updateAllCard.dim
       font.family: updateAllCard.fontFamily
       font.pixelSize: Style.font.caption

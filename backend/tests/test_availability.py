@@ -13,8 +13,16 @@ from unittest import mock
 
 from helpers import FakeXDGTestCase, FixtureHTTPServer
 
-from omarchy_appimage import cli, net, settings, updaters
+from omarchy_appimage import net, settings, updaters
+from omarchy_appimage.commands import checks
+from omarchy_appimage.commands.checks import cmd_fetch_updates, cmd_list_updates
+from omarchy_appimage.commands.envelope import (OperationError, UsageError,
+                                                appimage_provider)
+from omarchy_appimage.commands.listing import cmd_list_installed
+from omarchy_appimage.commands.update import cmd_update
 from omarchy_appimage.ini_config import Config
+from omarchy_appimage.provider import InternalError
+from omarchy_appimage.updaters import UpdateManagerChecker
 from omarchy_appimage.updaters import (CodebergUpdater, ForgejoUpdater,
                                        GithubUpdater, GitlabUpdater,
                                        StaticFileUpdater, UpdateManager)
@@ -31,11 +39,11 @@ def _fake_element(path='/tmp/app/Fake App.appimage'):
 class ManagerVerdictTests(unittest.TestCase):
     """What each source can prove, without any network."""
 
-    def test_a_plain_static_url_is_only_a_size_check(self):
+    def test_a_plain_static_url_has_no_verification_method(self):
         manager = StaticFileUpdater(_fake_element())
         with mock.patch.object(manager, 'get_config',
                                return_value={'url': 'https://x/a.appimage'}):
-            self.assertEqual(manager.verification_method(), 'size')
+            self.assertEqual(manager.verification_method(), 'none')
 
     def test_a_zsync_control_file_is_a_digest_check(self):
         manager = StaticFileUpdater(_fake_element())
@@ -106,10 +114,10 @@ class LoopbackCliTestCase(FakeXDGTestCase):
         with redirect_stdout(out), redirect_stderr(err):
             try:
                 code = func(args)
-            except cli.UsageError as e:
+            except UsageError as e:
                 err.write(f'Error: {e}\n')
                 code = 2
-            except (cli.OperationError, cli.InternalError) as e:
+            except (OperationError, InternalError) as e:
                 err.write(f'Error: {e}\n')
                 code = 1
         return out.getvalue(), err.getvalue(), code
@@ -122,23 +130,23 @@ class AvailabilityCliTests(LoopbackCliTestCase):
         self.install_fake_app()
         server = FixtureHTTPServer(routes)
         self.addCleanup(server.close)
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url(url_path)})
         return el, server
 
-    def test_a_size_only_source_is_listed_as_not_installable(self):
+    def test_a_plain_static_source_is_listed_as_not_installable(self):
         self._app_with_source({'/f.appimage': (200, {}, b'B' * 5000)})
         with mock.patch.object(net, 'check_internet', return_value=True):
-            out, err, code = self.run_cmd(cli.cmd_list_updates, ['--json'])
+            out, err, code = self.run_cmd(cmd_list_updates, ['--json'])
         self.assertEqual(code, 0, err)
         app = json.loads(out)['updates'][0]
-        self.assertEqual(app['verification'], 'size')
+        self.assertEqual(app['verification'], 'none')
         self.assertIs(app['installable'], False)
 
     def test_a_listing_without_a_check_reports_no_verdict(self):
         self.install_fake_app()
-        out, err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+        out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
         self.assertEqual(code, 0, err)
         app = json.loads(out)['installed'][0]
         self.assertEqual(app['verification'], 'none')
@@ -149,10 +157,10 @@ class AvailabilityCliTests(LoopbackCliTestCase):
         # a second opinion. Same source, same policy, both must refuse.
         el, _server = self._app_with_source({'/f.appimage': (200, {}, b'B' * 5000)})
         with mock.patch.object(net, 'check_internet', return_value=True):
-            out, _err, _code = self.run_cmd(cli.cmd_list_updates, ['--json'])
+            out, _err, _code = self.run_cmd(cmd_list_updates, ['--json'])
         self.assertIs(json.loads(out)['updates'][0]['installable'], False)
 
-        manager = cli.UpdateManagerChecker.check_url_for_app(el)
+        manager = UpdateManagerChecker.check_url_for_app(el)
         with self.assertRaises(Exception) as caught:
             manager.download(self.sandbox)
         self.assertIn('refusing to install an unverified artifact',
@@ -208,13 +216,13 @@ class UpdateStateMergeTests(LoopbackCliTestCase):
         self.install_fake_app()
         server = FixtureHTTPServer({})
         self.addCleanup(server.close)
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage')})
         self._seed_state({'fakeapp.desktop': 'earlier-release|5000'})
 
         with mock.patch.object(net, 'check_internet', return_value=True):
-            _out, _err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+            _out, _err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(code, 0)
 
         # the check could not see the release (no route), so what the last
@@ -226,15 +234,15 @@ class UpdateStateMergeTests(LoopbackCliTestCase):
         self.install_fake_app()
         server = FixtureHTTPServer({'/f.appimage': (200, {}, b'B' * 5000)})
         self.addCleanup(server.close)
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage')})
         self._seed_state({'fakeapp.desktop': '|5000'})
 
         sent = mock.Mock(return_value=mock.Mock(returncode=0))
         with mock.patch.object(net, 'check_internet', return_value=True), \
-                mock.patch.object(cli, 'run_command', sent):
-            out, _err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+                mock.patch.object(checks, 'run_command', sent):
+            out, _err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(code, 0)
         self.assertFalse(json.loads(out)['notified'])
         self.assertEqual(sent.call_count, 0)
@@ -242,7 +250,7 @@ class UpdateStateMergeTests(LoopbackCliTestCase):
     def test_entries_for_uninstalled_apps_are_dropped(self):
         self._seed_state({'ghost.desktop': 'gone|1'})
         with mock.patch.object(net, 'check_internet', return_value=True):
-            _out, _err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+            _out, _err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(code, 0)
         self.assertNotIn('ghost.desktop', settings.load_updates_state())
 
@@ -256,7 +264,7 @@ class UpdateStateMergeTests(LoopbackCliTestCase):
         self._seed_state({'invisible.desktop': {
             'signature': 'seen|1', 'installable': False, 'path': present}})
         with mock.patch.object(net, 'check_internet', return_value=True):
-            _out, _err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+            _out, _err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(code, 0)
         self.assertEqual(settings.load_updates_state()['invisible.desktop'],
                          {'signature': 'seen|1', 'installable': False,
@@ -266,13 +274,13 @@ class UpdateStateMergeTests(LoopbackCliTestCase):
         self.install_fake_app()
         server = FixtureHTTPServer({'/f.appimage': (200, {}, b'B' * 5000)})
         self.addCleanup(server.close)
-        el = cli.appimage_provider.list_installed()[0]
+        el = appimage_provider.list_installed()[0]
         Config.set_app_update_config(el, 'StaticFileUpdater',
                                      {'url': server.url('/f.appimage')})
         with mock.patch.object(net, 'check_internet', return_value=True), \
-                mock.patch.object(cli, 'run_command',
+                mock.patch.object(checks, 'run_command',
                                   mock.Mock(return_value=mock.Mock(returncode=0))):
-            _out, _err, code = self.run_cmd(cli.cmd_fetch_updates, ['--json'])
+            _out, _err, code = self.run_cmd(cmd_fetch_updates, ['--json'])
         self.assertEqual(code, 0)
         entry = settings.load_updates_state()['fakeapp.desktop']
         self.assertEqual(entry['signature'], '|5000')

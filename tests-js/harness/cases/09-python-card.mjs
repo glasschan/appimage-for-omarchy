@@ -112,14 +112,11 @@ export function run() {
     Model.pythonProbeOutcome(0, "", false) === "present"
     && Model.pythonProbeOutcome(3, "", false) === "missing")
 
-  // Panel-side install-verify gate (Panel.qml handleProbe, installVerifyPending
-  // branch): a probe that never answered arrives from Backend.handleTimeout as
-  // exitCode -1, and the mapper's fall-through default labels -1 "missing".
-  // Panel.qml therefore requires `outcome === "missing" && exitCode >= 0`
-  // before the verify branch may open the sudo terminal. These checks pin both
-  // ends of that chain — the timeout result really carries -1, and the mapper
-  // really defaults -1 to "missing" — so either changing forces a re-look at
-  // that gate.
+  // Panel-side install-verify gate: a probe that never answered arrives from
+  // Backend.handleTimeout as exitCode -1, and the mapper classifies it as
+  // "unknown" rather than "missing" (no trustworthy presence verdict). This
+  // keeps pythonMissing / install-verify from treating a timeout as absence;
+  // the panel shows a probe error and retries instead.
   {
     const timeoutResults = []
     const probeCtx = Backend.run(fakeProc(), { interval: 0, restart() {}, stop() {} },
@@ -129,9 +126,13 @@ export function run() {
       && timeoutResults[0].exitCode === -1 && timeoutResults[0].timedOut === true,
       JSON.stringify(timeoutResults))
   }
-  check("probe -1 never-answered maps to missing by default — Panel verify gate must not trust it",
-    Model.pythonProbeOutcome(-1, "", false) === "missing"
-    && Model.pythonProbeOutcome(-1, "", true) === "missing")
+  check("probe -1 / timedOut maps to unknown, never missing",
+    Model.pythonProbeOutcome(-1, "", false) === "unknown"
+    && Model.pythonProbeOutcome(-1, "", true) === "unknown"
+    && Model.pythonProbeOutcome(-1, "", false, true) === "unknown"
+    && Model.pythonProbeOutcome(0, "", false, true) === "unknown")
+  check("unexpected probe exit status maps to unknown",
+    Model.pythonProbeOutcome(4, "", false) === "unknown")
 
   // Exit-code semantics the panel's handleProbe routes on (pythonProbeOutcome).
   check("probe 0 → present", Model.pythonProbeOutcome(0, "", true) === "present")

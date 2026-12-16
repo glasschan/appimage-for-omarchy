@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import socket
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -367,6 +368,10 @@ def download_to_file(url: str, dest_path: str, progress_cb=None,
                      byte_cb=None) -> int:
     """Stream `url` to `dest_path` in 1 MiB chunks; returns the byte count.
 
+    The body is written to a private 0600 temp file in the destination
+    directory (never following or truncating a symlink at `dest_path`) and
+    published with os.replace only after a complete, fsynced transfer.
+
     Two independent time bounds: `timeout` is the per-read stall guard,
     `deadline` the absolute wall-clock budget for the whole download; a
     slow-drip server runs out of deadline.
@@ -378,11 +383,13 @@ def download_to_file(url: str, dest_path: str, progress_cb=None,
     throttle. Both callbacks are robust to emission errors: a callback
     that raises is disabled instead of failing the download. Raises
     NetworkError on transport failure, a short body, a body over
-    `max_bytes`, or a spent deadline; the partial `dest_path` is always
-    removed on failure."""
+    `max_bytes`, or a spent deadline; the private partial file is removed
+    on failure and an existing `dest_path` is left untouched."""
     done = 0
     declared = None
     start = time.monotonic()
+    tmp_path = None
+    tmp_fd = None
     try:
         with _open(url, timeout=timeout) as response:
             declared = _content_length(response)
@@ -390,12 +397,19 @@ def download_to_file(url: str, dest_path: str, progress_cb=None,
                 # rejected before the local file is created or appended to
                 raise NetworkError(f'{url}: download too large '
                                    f'({declared} > {max_bytes} bytes)')
-            # fdopen over explicit flags: same create/truncate semantics as
-            # open(dest_path, 'wb'), expressed so path-taint scanners can
-            # see the sink has no attacker-controlled component
-            with os.fdopen(os.open(dest_path,
-                                   os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                                   0o666), 'wb') as out:
+            # Write to a private temp file next to the destination: mkstemp
+            # creates it 0600 with O_EXCL (never following or truncating a
+            # symlink the destination path might point at), then os.replace
+            # publishes it atomically.
+            tmp_fd, tmp_path = tempfile.mkstemp(
+                prefix='.download-',
+                dir=os.path.dirname(os.path.abspath(dest_path)))
+            try:
+                os.fchmod(tmp_fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(tmp_fd, 'wb') as out:
+                tmp_fd = None
                 next_notify = 0.01
                 while True:
                     remaining = _remaining_or_raise(url, start, deadline,
@@ -421,17 +435,31 @@ def download_to_file(url: str, dest_path: str, progress_cb=None,
                             byte_cb(done, declared or 0)
                         except Exception:
                             byte_cb = None
+                out.flush()
+                os.fsync(out.fileno())
+            if declared and done < declared:
+                raise NetworkError(f'{url}: connection closed early '
+                                   f'({done} of {declared} bytes)')
+            os.replace(tmp_path, dest_path)
+            tmp_path = None
     except NetworkError:
-        _unlink_quietly(dest_path)
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            _unlink_quietly(tmp_path)
         raise
     except Exception as e:
-        _unlink_quietly(dest_path)
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            _unlink_quietly(tmp_path)
         raise NetworkError(f'{url}: {e}') from e
-
-    if declared and done < declared:
-        _unlink_quietly(dest_path)
-        raise NetworkError(f'{url}: connection closed early '
-                           f'({done} of {declared} bytes)')
     return done
 
 

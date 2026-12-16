@@ -1,0 +1,28 @@
+# Dev-only tool configuration — NOT shipped with the plugin.
+#
+# The runtime is Python stdlib-only: this file declares no dependencies and
+# release packaging copies an explicit runtime whitelist that excludes it.
+# The minimum supported Python version is 3.11; CI exercises 3.11, 3.12,
+# 3.13 and 3.14 (zstd AppImages fall back to the `zstd` CLI below 3.14), and
+# releases are built/tested on 3.14.
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["backend"]
+
+[tool.ruff.lint]
+# Correctness/syntax checks that catch real defects without forcing a
+# reformat of the existing hand-written style. Broader style rules are
+# opt-in locally; they are not part of the CI gate.
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.ruff.format]
+quote-style = "single"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.black]
+target-version = ["py311"]
+line-length = 100
+skip-string-normalization = true

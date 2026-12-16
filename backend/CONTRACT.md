@@ -4,6 +4,14 @@
 > Python backend. The QML layer must only rely on what is documented here.
 >
 > Backend derived from GearLever (c) mijorus, GPL-3.0.
+>
+> **Versioning single source.** The plugin/backend version is the `version`
+> field of the repository's `manifest.json`. `constants.BACKEND_VERSION`
+> reads that manifest at import time (safe fallback `0.0.0` if it is
+> missing or unreadable), and `net.py`'s `User-Agent` reports
+> `io.github.glasschan.appimage/<version>`. Bump only `manifest.json`.
+> The `v0.4.2` tag mentioned later is a historical marketplace
+> security-review tag, not the plugin version.
 
 ## Invocation
 
@@ -11,7 +19,7 @@
 python3 <plugin_dir>/backend/main.py [OPTION]...
 ```
 
-- Runtime: Python 3, **standard library only** (no third-party packages).
+- Runtime: Python 3.11+, **standard library only** (no third-party packages).
 - External tools: none required for AppImage handling. `unsquashfs` /
   `bsdtar` are used as optional fallbacks for exotic squashfs compressions;
   `zstd` CLI is used only on Python < 3.14 for zstd-compressed AppImages;
@@ -43,6 +51,17 @@ Lists integrated apps. Plain text (name, version, path) or JSON. Runs the
 janitor sweep first (see *Document lifecycle* under `--update --async`)
 — best-effort, it can never fail the listing.
 
+**Read-only listing; explicit repair.** The provider's `list_installed()`
+is read-only by default: a clobbered desktop entry or an entry point
+pointing at a moved plugin directory is recovered for display from its
+`apps.ini` record, but a listing never rewrites a desktop entry or
+`apps.ini`. Those repairs run only through the explicit `--repair-entries`
+verb (or `list_installed(repair=True)` / `repair_entries()`), under the
+plugin-wide install lock. The listing's throttled janitor sweep still
+runs best-effort: it may update its own throttle marker/icon registry and
+remove expired job documents or orphan temp directories, but it never
+edits desktop entries or `apps.ini`.
+
 For every app an update source is resolved **locally** (the per-app config
 in `apps.ini`, else the AppImage's embedded `.upd_info` ELF section — no
 network access), so `manager` / `embedded_source` are filled. An app whose
@@ -63,20 +82,28 @@ app whose check failed keeps its last known verdict (issue #43's rule).
 
 **Icon display gate (additive `icon_safe`, tickets #62/#63).** Each app
 object also carries `icon_safe: {"png": bool, "svg": bool} | null`: one
-key per EXISTING candidate (`<managed>/.icons/<basename-without-
-extension>.png`, then `.svg` — a candidate that does not exist gets no
-key), true only when the CURRENT sanitiser (`icon.sanitize_icon`,
-`SANITIZER_VERSION`) proved that exact file — via the persisted per-file
-verdict registry (`sanitized-icons.json`, see *Filesystem layout*) or a
-fresh verification that may rewrite the file. Per-candidate since #63:
-a .png that is verdict-safe but fails to DECODE makes the row's `Image`
-fall through to the next candidate, so the row loads only the candidates
-whose OWN verdict is true — the safe png never vouches for the svg. No
-icon file at all, or a non-object `icon_safe` (an older backend),
-reports `null`. The listing is the proof, and it never relaxes the sweep:
-a file that cannot be sanitised reports `false` for its key and stays on
-disk (deletion belongs to the sweep). **The panel row renders its built-in
-glyph unless the candidate's own verdict is exactly true** — the row's
+key per EXISTING candidate next to the app itself
+(`<dirname(path)>/.icons/<basename-without-extension>.png`, then `.svg` —
+a candidate that does not exist gets no key), true only when the CURRENT
+sanitiser (`icon.sanitize_icon`, `SANITIZER_VERSION`) proved that exact
+file — via the persisted per-file verdict registry (`sanitized-icons.json`,
+see *Filesystem layout*) or a fresh verification that may rewrite the
+file. Per-candidate since #63: a .png that is verdict-safe but fails to
+DECODE makes the row's `Image` fall through to the next candidate, so the
+row loads only the candidates whose OWN verdict is true — the safe png
+never vouches for the svg. No icon file at all, or a non-object
+`icon_safe` (an older backend), reports `null`. The listing is the proof,
+and it never relaxes the sweep: a file that cannot be sanitised reports
+`false` for its key and stays on disk (deletion belongs to the sweep).
+The listing also emits the additive listing-only key `icon_base`
+(string or `null`): the exact extension-less base
+`<dirname(path)>/.icons/<stem>` whose candidates were verified, or `null`
+when there is no verified candidate or the directory is not a safe
+candidate directory (a symlinked `.icons` is refused). QML loads
+`<icon_base>.png` / `<icon_base>.svg`, so the gate and the row always
+read the same directory, including for apps outside the managed folder.
+**The panel row renders its built-in glyph unless the candidate's own
+verdict is exactly true** — the row's
 decoder never opens `.icons/<base>.{png,svg}` unproved (not during a
 throttle window, not after an interrupted sweep, not past the sweep's
 file cap, not after a failed atomic rewrite). **Accepted residual:** the
@@ -117,8 +144,9 @@ ours: `running: true` with `running_pids: 0` means the `fuse.*` mount is
 still attributed to the file while no process of ours answers —
 `running_pids` is display-only and no command ever reads it back.
 
-**`runtime` block (fuse2).** Every successful JSON envelope also carries an
-additive `runtime` block: `{"fuse2": <state>}` with exactly one of
+**`runtime` block (fuse2).** The `--list-installed --json` envelope — and
+only that envelope — carries an additive `runtime` block:
+`{"fuse2": <state>}` with exactly one of
 
 | State | Meaning |
 |---|---|
@@ -137,7 +165,7 @@ absent, non-zero exit) with no glob hit reports `unknown`. Probing never
 errors the call: the block is always present and any unexpected probe
 failure is logged and reported as `unknown`. Consumers must treat
 `unknown` as "no claim" (no fuse2 hint may be shown unless the state is
-exactly `missing`).
+exactly `missing`). No other verb's JSON document carries `runtime`.
 
 ### `--integrate <path> [--yes] [--replace] [--json]`
 
@@ -163,15 +191,23 @@ file (GearLever's `move-appimage-on-integration` default).
 wins) and routed to a download/verify path; after a successful install the
 matching per-app update source is auto-populated in `apps.ini` (an existing
 source is **never overwritten** — a manual `--set-update-source` choice
-wins):
+wins).
+
+Classification normalizes the host before matching (`hostname` lower-cased
+with any trailing dot removed; an explicit default port 443 is accepted).
+Userinfo, non-default or malformed ports, and a malformed release tag or
+filename are refused with a typed error document (exit 1). A known
+provider URL (GitHub/GitLab/Codeberg/Forgejo) is never downgraded to a
+static download: a release-API lookup failure for cases 3–5 refuses the
+install instead of falling back to case 6.
 
 | # | URL form | Download | Digest | Auto-source |
 |---|---|---|---|---|
 | 1 | `github.com/<o>/<r>/releases/download/<tag>/<f>` | asset | `sha256:` **required** (GitHub API) | `GithubUpdater {repo, repo_filename, allow_prereleases=false}` |
 | 2 | any host, path ends `.zsync` | control file's target | `SHA-1:` from the control file when present | `StaticFileUpdater {url: <the .zsync url>}` |
-| 3 | host `gitlab.com` | GitLab release API asset | none (reduced) | `GitlabUpdater {repo_url, repo_filename}` |
-| 4 | host `codeberg.org` | Gitea API on codeberg.org | none (reduced) | `CodebergUpdater {repo, repo_filename, allow_prereleases=false}` |
-| 5 | other host, `/releases/download/<tag>/<f>` | Gitea API at that host | none (reduced) | `ForgejoUpdater {repo_url, repo_filename, allow_prereleases=false}` |
+| 3 | host `gitlab.com` | GitLab release API asset; lookup failure refuses | none (reduced) | `GitlabUpdater {repo_url, repo_filename}` |
+| 4 | host `codeberg.org` | Gitea API on codeberg.org; lookup failure refuses | none (reduced) | `CodebergUpdater {repo, repo_filename, allow_prereleases=false}` |
+| 5 | other host, `/releases/download/<tag>/<f>` | Gitea API at that host; lookup failure refuses | none (reduced) | `ForgejoUpdater {repo_url, repo_filename, allow_prereleases=false}` |
 | 6 | anything else (plain https URL) | the pasted URL | none (reduced) | `StaticFileUpdater {url: <the pasted url>}` |
 
 `repo_filename` is the asset filename with the release's version (tag minus
@@ -211,11 +247,14 @@ because no digest exists**. In that case the artifact is downloaded, then
 accepted only if it passes the AppImage magic-byte check and its byte count
 equals the advertised size when one is known (release-API `size`; an HTTP
 `Content-Length` short body already fails inside the transport), and a
-WARNING records that assurance was reduced. If the release-API lookup for
-cases 3–5 fails (404/network) the pasted URL is installed as a case-6
-static source instead of erroring. **`--update` and the update managers are
-unaffected**: they keep the strict mandatory-digest policy below, and the
-auto-populated cases 3–5 sources therefore still refuse to install updates.
+WARNING records that assurance was reduced. **Known release providers fail
+closed**: if the release-API lookup for cases 3–5 fails (404/network) or
+returns no matching asset, or a known-provider release URL has a malformed
+tag/filename, the command exits 1 with an error document — it never
+downgrades to an unverified case-6 static install. **`--update` and the
+update managers are unaffected**: they keep the strict mandatory-digest
+policy below, and the auto-populated cases 3–5 sources therefore still
+refuse to install updates.
 
 **Progress stream (`--integrate <url> --json`, ticket #58).** The command
 is no longer silent for the whole transfer: it emits one JSON object per
@@ -250,10 +289,12 @@ without installing, downloading or executing anything. Read-only and
 re-classifies/re-verifies at its own runtime (a file can change between
 preview and confirm; nothing is cached or trusted across the two).
 
-- **Zero network**: classification is by URL shape (the exact classifier
-  of `--integrate <url>`, first match wins, same source `kind` values)
-  and no request is ever made — release metadata, digests and `.zsync`
-  control files are only fetched at integrate time. Fully usable offline.
+- **Zero network**: classification is by URL shape (the exact normalized,
+  fail-closed classifier of `--integrate <url>`, first match wins, same
+  source `kind` values) and no request is ever made — release metadata,
+  digests and `.zsync` control files are only fetched at integrate time.
+  Fully usable offline. A malformed known-provider URL produces the typed
+  error document (exit 1), `--json` never downgrades it to `static`.
 - **The AppImage is never executed.** For local files the embedded
   desktop entry is read in place (stdlib squashfs reader, bounded by the
   same superblock quotas extraction uses, nothing written to disk).
@@ -268,16 +309,18 @@ Verification matrix — what integrate WILL verify, so a source that
 installs without a publisher-attested digest says so before the
 download starts:
 
-| source `kind` | `verification.method` | `reduced_assurance` |
-|---|---|---|
-| `local` | `none` | `false` — no download; the AppImage magic-byte check only |
-| `github` | `sha256` | `false` — API digest mandatory at integrate time |
-| `zsync` | `zsync-sha1` | `false` — SHA-1 when the control file publishes one, else the reduced checks; the control file is only readable at integrate time |
-| `gitlab` / `codeberg` / `forgejo` / `static` | `none` | `true` — reduced assurance |
+| source `kind` | `verification.method` | `verification.policy` | `reduced_assurance` |
+|---|---|---|---|
+| `local` | `none` | `null` (nothing is fetched) | `false` — no download; the AppImage magic-byte check only |
+| `github` | `sha256` | `strict` | `false` — API digest mandatory at integrate time |
+| `zsync` | `zsync-sha1` | `reduced` | `false` — SHA-1 when the control file publishes one, else the reduced checks; the control file is only readable at integrate time |
+| `gitlab` / `codeberg` / `forgejo` / `static` | `none` | `reduced` | `true` — reduced assurance |
 
-The `method` vocabulary is the same one `<app>.verification` uses, and each
-entry also names the fetch `policy` it will run under (`reduced`, or `null`
-when nothing is fetched) — see Fetch policies.
+The `method` vocabulary is the same one `<app>.verification` uses.
+`verification.policy` is `strict` for GitHub (a missing digest refuses),
+`reduced` for zsync/GitLab/Codeberg/Forgejo/static, and `null` for a local
+file when nothing is fetched — see Fetch policies. The `policy` field is
+always present in the preview document.
 
 Flags: `already_integrated` is true when the file's content already
 matches an app a desktop entry backs (integrate would print
@@ -295,12 +338,44 @@ Plain text (no `--json`): a short human-readable preview block.
 The document schema is under "JSON schemas" below; keys are additive
 within `schema_version` 1 (same policy as `exec_arguments`).
 
+### `--repair-entries [--json]`
+
+Explicit repair pass for **plugin-owned** desktop entries and entry
+points. These repairs run only through this verb (or
+`list_installed(repair=True)` / `repair_entries()`), under the plugin-wide
+install lock (`$XDG_STATE_HOME/io.github.glasschan.appimage/install.lock`);
+a listing never writes them. The background service calls
+`--repair-entries` once at shell startup.
+
+- Repairs a clobbered desktop entry only when an `apps.ini` record proves
+  plugin ownership: restores `TryExec`, `Exec` (scale-aware entry point,
+  current backend directory), `Icon`, and `X-AppImage-Version` from the
+  recorded `version` when the entry lost it, then persists the current
+  `launch_backend_dir`.
+- Re-points an entry-point `Exec` whose recorded `launch_backend_dir` no
+  longer matches the running plugin directory.
+- Never touches a foreign desktop entry (one without an `apps.ini`
+  record), and never modifies the AppImage, icon or update source.
+
+Real example output (exit 0):
+
+```json
+{"schema_version": 1, "result": "ok", "repaired": ["/home/user/.local/share/applications/neovim.desktop"]}
+```
+
+`repaired` is the sorted list of desktop paths actually rewritten during
+this pass (empty list when nothing needed repair). Plain text prints
+`No desktop entries needed repair` or the repaired paths. The verb takes
+no other options.
+
 ### `--remove <target> [--yes] [--delete] [--json]`
 
 Refused while an update job for that app is active — exit 1,
 `<path> is being updated by a running job (pid <pid>); refusing to remove
-it`. Removing the file under a job that is about to replace it would leave
-the job installing a file with no installation record.
+it` (or `<path> is being updated right now; refusing to remove it` when a
+synchronous update holds the job-log claim without a document). Removing
+the file under a job that is about to replace it would leave the job
+installing a file with no installation record.
 
 Removes an integrated app. `<target>` is resolved in this order:
 
@@ -310,10 +385,37 @@ Removes an integrated app. `<target>` is resolved in this order:
 4. the desktop id of a **stale record** — an `apps.ini` record whose
    `.desktop` file is gone (see `--list-installed`)
 
+Each path is removed only when it is bound to the app: the AppImage must
+equal the path recorded in `apps.ini` or lie inside the managed folder; the
+desktop entry must equal the recorded path or live in the user
+applications dir and actually point at this image; the icon must equal the
+recorded icon path or live in `<managed>/.icons` with a matching stem.
+Directories and FIFOs are refused; an unbound path is never removed. An
+unbound or refused AppImage stops the removal before its desktop entry or
+icon is touched.
+
 The AppImage, its `.desktop` file and its icon are moved to the FreeDesktop
 trash (`$XDG_DATA_HOME/Trash`); `--delete` removes them permanently instead.
-Per-app config entries (including the update source) are deleted either way.
-**All commands taking a `<target>` use this same resolution order.**
+Per-app config entries (including the update source) are deleted when the
+removal reports no errors. **All commands taking a `<target>` use this same
+resolution order.**
+
+**Partial / error removal results (additive, exit 1).** When some paths
+were removed but another could not (`partial`) or nothing could be removed
+(`error`), `--json` prints a result document carrying the surviving and
+removed paths:
+
+```json
+{"schema_version": 1, "result": "partial", "message": "Removal was incomplete; surviving path(s): ...", "error": "<detail>", "surviving_paths": ["<path>", ...], "removed_paths": ["<path>", ...], "app": <app>}
+{"schema_version": 1, "result": "error", "message": "Could not remove <path>: ...", "error": "<detail>", "surviving_paths": ["<path>", ...], "removed_paths": [], "app": <app>}
+```
+
+`surviving_paths` lists every path still present (including error paths),
+`removed_paths` lists what was actually removed, and `error` joins the
+per-path detail (`path: error`). Plain text prints the message to stderr.
+The success shape is unchanged: `{"result": "removed", "message": ...,
+"app": <app>}` (exit 0). `surviving_paths`, `removed_paths` and `app` are
+additive keys within `schema_version` 1.
 
 Nothing is ever removed automatically: a stale record is only cleaned up
 when the user asks for it explicitly (`--remove <desktop id> --yes`).
@@ -331,9 +433,15 @@ Checks every installed app that has an update source (custom config or
 embedded `.upd_info`) for a new release. Apps without a source are skipped;
 per-app errors are logged (stderr) and skipped.
 
-- Offline (no connectivity): exit 1 — plain text prints
+- Offline (derived per source): exit 1 — plain text prints
   `Internet connection not available` to stderr; `--json` prints the error
-  document (see below).
+  document (see below). There is **no generic connectivity preflight** and
+  no third-party probe host: reachability is decided by each app's own
+  update source. A sweep is offline when at least one app with an update
+  source was checked and every such check stayed `unknown` (network error /
+  unreachable source). An installation with no update sources is not
+  offline — it simply has nothing to check. An offline sweep leaves
+  `updates-state.json` untouched.
 - Plain text (real output):
 
   ```
@@ -345,7 +453,7 @@ per-app errors are logged (stderr) and skipped.
 - JSON (real example output):
 
 ```json
-{"schema_version": 1, "updates": [{"name": "Neovim (v0.11.3)", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": 10996237, "manager": "StaticFileUpdater", "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F"}]}
+{"schema_version": 1, "updates": [{"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": "v0.12.0", "download_size": 10996237, "manager": "GithubUpdater", "verification": "sha256", "installable": true, "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F", "launch_argv": ["env", "DESKTOPINTEGRATION=1", "/home/user/AppImages/neovim.appimage"], "launch_scale_argv": ["/home/user/AppImages/neovim.appimage"], "pending_update": true, "pending_version": "v0.12.0", "pending_installable": true, "icon_safe": null}]}
 ```
 
 Like `--fetch-updates`, a completed sweep writes the durable check
@@ -433,7 +541,8 @@ byte is downloaded.
   `updates-state.json` (see the last bullet): the pinned pending verdict
   is stale, so the row marker, the badge count and the Update button go
   away instead of waiting for the next sweep.
-- Authenticity policy (v0.4.2): installation only proceeds for sources
+- Authenticity policy (security-review tag v0.4.2, not the plugin
+  version): installation only proceeds for sources
   that expose a cryptographic digest (GitHub asset digest, zsync SHA-1
   control-file line). A source without one (plain static URL, GitLab,
   Codeberg, Forgejo) fails the download with a clear refusal message —
@@ -465,13 +574,13 @@ byte is downloaded.
 Real example output (success):
 
 ```json
-{"schema_version": 1, "result": "updated", "message": "/home/user/AppImages/neovim.appimage was updated successfully", "app": {"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": null, "manager": null, "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F"}, "downloaded_bytes": 10996237}
+{"schema_version": 1, "result": "updated", "message": "/home/user/AppImages/neovim.appimage was updated successfully", "app": {"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.12.0", "available_version": "v0.12.0", "download_size": 10996237, "manager": "GithubUpdater", "verification": "sha256", "installable": null, "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F", "launch_argv": ["env", "DESKTOPINTEGRATION=1", "/home/user/AppImages/neovim.appimage"], "launch_scale_argv": ["/home/user/AppImages/neovim.appimage"], "pending_update": false, "pending_version": null, "pending_installable": null, "icon_safe": null}, "downloaded_bytes": 10996237}
 ```
 
 Real example output (up-to-date):
 
 ```json
-{"schema_version": 1, "result": "up-to-date", "app": {"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": 10996237, "manager": "StaticFileUpdater", "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F"}}
+{"schema_version": 1, "result": "up-to-date", "app": {"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": 10996237, "manager": "StaticFileUpdater", "verification": "none", "installable": null, "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F", "launch_argv": ["env", "DESKTOPINTEGRATION=1", "/home/user/AppImages/neovim.appimage"], "launch_scale_argv": ["/home/user/AppImages/neovim.appimage"], "pending_update": false, "pending_version": null, "pending_installable": null, "icon_safe": null}}
 ```
 
 Real example output (skipped-running, exit 0):
@@ -527,7 +636,7 @@ returns immediately.
   is no longer implicitly non-interactive: when stdin is a TTY and the app
   is running and neither `--yes` nor `--keep-both` is given, the **parent**
   asks the same `y/N` question before it spawns anything, and a yes
-  appends `--kill-running` to the grandchild's argv. A no (or Ctrl-C, or
+  gives the grandchild the `--kill-running` grant. A no (or Ctrl-C, or
   EOF) starts no job at all and answers like the sync path: exit 0,
   result `skipped-running` with the message that names the two flags.
   `--yes` and `--json` never ask, and `--keep-both` never asks because
@@ -554,6 +663,7 @@ refresh at least every 2 s (`JOB_HEARTBEAT_INTERVAL_SECONDS`).
 
 | Key | Type | Notes |
 |---|---|---|
+| `schema_version` | int | Always `1` |
 | `desktop_id` | string | The app's desktop id (e.g. `neovim.desktop`) |
 | `phase` | string | Writer-set: `starting` / `downloading` / `verifying` / `replacing` / `done` / `error`. Terminal: `done`, `error`. `verifying` is best-effort: sources without a `Content-Length` go straight from `downloading` to `replacing` |
 | `progress` | float | Download fraction 0.0–1.0 (1.0 from `replacing` on) |
@@ -565,7 +675,7 @@ refresh at least every 2 s (`JOB_HEARTBEAT_INTERVAL_SECONDS`).
 | `status` | string or null | Terminal result: `updated` / `up-to-date` / `skipped-running` / `error`; `null` while running |
 | `new_version` | string or null | Installed release (`updated` jobs) |
 | `error` | string or null | Error text (`error` jobs); the traceback tail goes to the log, never into the document |
-| `force_quit` | object or absent | **Additive** record of the running-app grant: `{"count": n, "sigkill": bool}` — how many processes this job signalled and whether any needed `SIGKILL`. Present **only** when the job actually closed something (`--kill-running`, or the consented question); absent in every other document, including a granted job that found nothing to close **and every `up-to-date` document** (nothing was applied, so no close can be claimed — the finishing writer drops a stale record). `count` is the whole job's: the processes signalled by the job-start quit plus those the pre-replace re-check had to close, i.e. every pid that got a `SIGTERM`/`SIGKILL`, not just the ones still alive at the end. The record is written on **terminal `error` documents too** — a job that closed the app and then failed is exactly the case where the user needs to know. The field never changes `status`, `phase` or `schema_version`, and the CLI's `--json` result does not carry it; when it is present the panel's banner appends its closed-app clause (`Model.js` `jobDoneBanner` for `updated`, `jobErrorBanner` for `error`), and a `sigkill: true` picks the force-quit wording over the plain close wording |
+| `force_quit` | object or absent | **Additive** record of the running-app grant: `{"count": n, "sigkill": bool}` — how many processes this job signalled and whether any needed `SIGKILL`. Present **only** when the job actually closed something (`--kill-running`, or the consented question); absent in every other document, including a granted job that found nothing to close **and every `up-to-date` document** (nothing was applied, so no close can be claimed — the finishing writer drops a stale record). `count` is the whole job's: the processes signalled by the job-start quit plus those the pre-replace re-check had to close, i.e. every pid that got a `SIGTERM`/`SIGKILL`, not just the ones still alive at the end. The record is also written on a terminal `error` document when the app was closed and the update then failed; it is never written on an `up-to-date` document. The field never changes `status`, `phase` or `schema_version`, and the CLI's `--json` result does not carry it; when present, the panel's banner appends its closed-app clause (`Model.js` `jobDoneBanner` for `updated`, `jobErrorBanner` for `error`), and `sigkill: true` selects the force-quit wording. |
 
 **Liveness rule:** a job is **ACTIVE** if and only if its phase is
 non-terminal **and** its `pid` is alive **and** its `heartbeat` is
@@ -647,12 +757,12 @@ update string**).
 - `key=value` pairs must match the manager's config keys **exactly**
   (missing or extra keys → exit 2 with the required list). Boolean keys
   accept `1/true/yes/on` and `0/false/no/off`. The manager's own
-  validation runs last (e.g. a non-HTTP URL → exit 2).
+  validation runs last (e.g. a non-HTTPS URL → exit 2).
 
 Real example output (set):
 
 ```json
-{"schema_version": 1, "result": "set", "app": {"name": "Neovim (v0.11.3)", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": null, "manager": "StaticFileUpdater", "embedded_source": false, "running": false, "exec_arguments": "%F"}, "manager": "StaticFileUpdater", "config": {"url": "https://example.com/nvim.appimage"}}
+{"schema_version": 1, "result": "set", "app": {"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": null, "manager": "StaticFileUpdater", "verification": "none", "installable": null, "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F", "launch_argv": ["env", "DESKTOPINTEGRATION=1", "/home/user/AppImages/neovim.appimage"], "launch_scale_argv": ["/home/user/AppImages/neovim.appimage"], "pending_update": false, "pending_version": null, "pending_installable": null, "icon_safe": null}, "manager": "StaticFileUpdater", "config": {"url": "https://example.com/nvim.appimage"}}
 ```
 
 ### `--get-update-source <target> [--json]`
@@ -691,8 +801,12 @@ matched against release asset names; when several assets match, the local
 architecture is preferred; for GitHub, a `sha256:` asset digest is
 compared against the local file when present (otherwise the size —
 availability stays informative either way, only installation demands a
-digest); `.zsync` sources use the control file's `SHA-1:` line. The FTP
-updater is **not ported** (P2).
+digest); `.zsync` sources use the control file's `SHA-1:` line. A plain
+`StaticFileUpdater` URL publishes no digest and reports
+`verification: "none"`: it is check-only (it can report a changed file,
+but strict `--update` refuses to install it); a `.zsync` static source
+reports `zsync-sha1`, or `size` after a control file with no `SHA-1:`
+line was read. The FTP updater is **not ported** (P2).
 
 ### `--fetch-updates [--json]`
 
@@ -701,7 +815,13 @@ One-shot background update check (F8) for the panel's timer service —
 
 Behaviour:
 
-1. Offline → `{"schema_version": 1, "updates": [], "notified": false, "offline": true}` and the state file is not touched.
+1. Offline (same per-source rule as `--list-updates`: at least one app
+   with a source was checked and every such check stayed `unknown`; no
+   generic connectivity probe is made) →
+   `{"schema_version": 1, "updates": [], "notified": false, "offline": true}`
+   and the state file is not touched. An installation with no update
+   sources is not offline: it returns `offline: false` with an empty
+   `updates` list.
 2. Otherwise the same checks as `--list-updates` run. Per-app signature =
    `"<available_version>|<download_size>"` (e.g. `"v0.12.0|11000000"`).
 3. Updates whose signature **differs** from `updates-state.json` (or that
@@ -743,7 +863,7 @@ next sweep announce the same release again.
 Real example output (update available, first run, notification delivered):
 
 ```json
-{"schema_version": 1, "updates": [{"name": "Neovim (v0.11.3)", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": 10996237, "manager": "StaticFileUpdater", "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F"}], "notified": true, "offline": false}
+{"schema_version": 1, "updates": [{"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": "v0.12.0", "download_size": 10996237, "manager": "GithubUpdater", "verification": "sha256", "installable": true, "embedded_source": false, "running": false, "running_pids": 0, "exec_arguments": "%F", "launch_argv": ["env", "DESKTOPINTEGRATION=1", "/home/user/AppImages/neovim.appimage"], "launch_scale_argv": ["/home/user/AppImages/neovim.appimage"], "pending_update": true, "pending_version": "v0.12.0", "pending_installable": true, "icon_safe": null}], "notified": true, "offline": false}
 ```
 
 Second run with no change: same shape, `"notified": false`.
@@ -1005,6 +1125,15 @@ ignored token.
     fully informative; only installation fails closed.
   A verification failure raises an error and the partial artifact is
   removed.
+- **Private state and locks** — plugin-wide installs and explicit desktop
+  repairs serialize on `<XDG_STATE_HOME>/io.github.glasschan.appimage/
+  install.lock`; `settings.json`, `apps.ini` and `updates-state.json`
+  read-modify-writes take per-file `flock` siblings. `settings.json`,
+  `apps.ini`, `updates-state.json`, job documents/logs and lock files are
+  written 0600; the plugin state dir and `jobs/` are created 0700 where
+  possible. App downloads write to a private 0600 temp file next to the
+  destination and publish with `os.replace`, so a symlink at the
+  destination is replaced, never followed.
 - **Atomic install** — the AppImage and its icon are written through an
   exclusive mkstemp descriptor next to their destination, fchmod'd,
   fsync'd, then `os.replace()`d into place; a planted symlink or FIFO at
@@ -1062,7 +1191,7 @@ No arguments prints usage and exits **2**.
 
 ## JSON schemas (schema_version 1)
 
-### `<app>` object (all keys always present)
+### `<app>` object (keys emitted by `_make_app_json`; `icon_base` is listing-only)
 
 | Key | Type | Notes |
 |---|---|---|
@@ -1078,7 +1207,8 @@ No arguments prints usage and exits **2**.
 | `pending_update` | boolean | True when the plugin's durable check record holds an entry for this app — the last successful check found a newer release. Read from that record (never recomputed by a listing), so it survives the 10 s listing poll and a shell restart; `false` when there is no entry (no check has run, or the last check found the app up to date) |
 | `pending_version` | string or null | The release version that check found; `null` when there is no record, or when the source named no version (a plain-URL/zsync source). A pending release can therefore be reported without a version |
 | `pending_installable` | boolean or null | Whether that pending release could be installed (`true` / `false`); `null` when there is no record — including a legacy plain-signature entry written before this version. A verdict here never promises the fetch will succeed: the strict policy still decides at install time |
-| `icon_safe` | object \| null | The display gate (tickets #62/#63): `{"png": bool, "svg": bool}`, one key per existing `.icons/<base>.<ext>` candidate — true only when the current sanitiser proved that exact file; `null` when no icon file exists (see `--list-installed`). The panel loads only the candidates whose own verdict is true and shows its built-in glyph otherwise — the shell never opens an unproved icon file |
+| `icon_safe` | object \| null | The display gate (tickets #62/#63): `{"png": bool, "svg": bool}`, one key per existing candidate next to the app (`<dirname(path)>/.icons/<stem>.<ext>`) — true only when the current sanitiser proved that exact file; `null` when no icon file exists or no verdict is available (e.g. verbs other than `--list-installed`). The panel loads only the candidates whose own verdict is true and shows its built-in glyph otherwise — the shell never opens an unproved icon file |
+| `icon_base` | string or null | **Listing-only additive key**, emitted by `--list-installed` only: the exact verified extension-less base (`<dirname(path)>/.icons/<stem>`) the row loads `<icon_base>.png`/`.svg` from, or `null` when there is no verified candidate or the `.icons` directory is not a safe candidate directory (symlinked/absent). Other verbs do not emit this key |
 | `embedded_source` | boolean | True when the source comes from the AppImage's embedded `.upd_info` string (false for custom configs and for no source) |
 | `running` | boolean | True when the AppImage is currently running. Computed by **one rule shared with `running_pids`** (`utils._running_by_ps` → `procs.pids_for`'s `parent` list, plus the `fuse.*` mount signal for the runtime that has no attributable exe): a process whose `/proc/<pid>/exe` is the AppImage path (compared through `os.path.realpath`, so a symlinked install directory matches either way round), or a `fuse.*` mount in `/proc/mounts` attributed to it (matched on the mount source's basename — see Process identity under Security model). Because the mount signal can outlive the processes, `running: true` with `running_pids: 0` is possible: the mount is still there, no process of ours is |
 | `running_pids` | int | How many processes belong to this AppImage: the runtime parent (its `exe` is the AppImage path) **plus** the helpers running out of the `fuse.*` mount attributed to it — the set `--kill-running` would close (`procs.pids_for`). `0` when the app is not running (a non-running row is never scanned) and `0` when the count cannot be determined (a failed scan is a warning, never an error, and never flips `running`). **Display-only**: the panel's prompt names it; no command reads it back. A listing builds one process table (and one `/proc/mounts` read) and reuses it for every running row, because the panel polls the listing every 10 s |
@@ -1087,12 +1217,12 @@ No arguments prints usage and exits **2**.
 | `launch_scale_argv` | string array | The argv **tail** for the `--exec-with-scale` entry point (`launch.panel_exec_scale_argv`: `<image> [args]`, no env part — the detached spawn cannot carry env variables). The panel spawns `[backendCommand..., "--exec-with-scale", *launch_scale_argv]` so the panel launch shares the launcher's scale mechanism; the verb stamps `DESKTOPINTEGRATION=1` itself (see the launch contract under `--exec-with-scale`). Additive since ticket #35 |
 
 > `verification`, `installable`, `pending_update`, `pending_version`,
-> `pending_installable`, `icon_safe`, `exec_arguments`, `launch_argv`,
-> `launch_scale_argv` and `running_pids` are
-> **additive** keys: every other key keeps its meaning, and a reader that
-> ignores unknown keys (the QML layer does) is unaffected — the same way
-> `manager` / `embedded_source` / `download_size` were added.
-> `schema_version` therefore stays **1**.
+> `pending_installable`, `icon_safe`, `icon_base` (listing-only),
+> `exec_arguments`, `launch_argv`, `launch_scale_argv` and
+> `running_pids` are **additive** keys: every other key keeps its meaning,
+> and a reader that ignores unknown keys (the QML layer does) is unaffected
+> — the same way `manager` / `embedded_source` / `download_size` were
+> added. `schema_version` therefore stays **1**.
 
 ### `--list-installed --json`
 
@@ -1109,7 +1239,7 @@ Real example output (app with an embedded `gh-releases-zsync` string; the
 custom-config case looks the same with `embedded_source: false`):
 
 ```json
-{"schema_version": 1, "installed": [{"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": null, "manager": "GithubUpdater", "embedded_source": true, "running": false, "running_pids": 0, "exec_arguments": "%F", "launch_argv": ["env", "DESKTOPINTEGRATION=1", "/home/user/AppImages/neovim.appimage"], "launch_scale_argv": ["/home/user/AppImages/neovim.appimage"]}], "runtime": {"fuse2": "present"}}
+{"schema_version": 1, "installed": [{"name": "Neovim", "path": "/home/user/AppImages/neovim.appimage", "desktop_id": "neovim.desktop", "current_version": "v0.11.3", "available_version": null, "download_size": null, "manager": "GithubUpdater", "verification": "none", "installable": null, "embedded_source": true, "running": false, "running_pids": 0, "exec_arguments": "%F", "launch_argv": ["env", "DESKTOPINTEGRATION=1", "/home/user/AppImages/neovim.appimage"], "launch_scale_argv": ["/home/user/AppImages/neovim.appimage"], "pending_update": false, "pending_version": null, "pending_installable": null, "icon_safe": {"png": true}, "icon_base": "/home/user/AppImages/.icons/neovim"}], "runtime": {"fuse2": "present"}}
 ```
 
 Empty list:
@@ -1145,7 +1275,7 @@ Other `result` values: `already-integrated` (exit 0, app unchanged).
 Real example output (local file):
 
 ```json
-{"schema_version": 1, "result": "preview", "source": {"kind": "local", "input": "/home/user/Downloads/nvim.appimage"}, "verification": {"method": "none", "reduced_assurance": false, "note": "no download: the local file itself is integrated (AppImage magic-byte check only)"}, "destination": {"folder": "/home/user/AppImages", "filename": "neovim.appimage", "path": "/home/user/AppImages/neovim.appimage"}, "app": {"name": "Neovim", "version": "v0.11.3"}, "already_integrated": false, "name_conflict": false, "advisory": true}
+{"schema_version": 1, "result": "preview", "source": {"kind": "local", "input": "/home/user/Downloads/nvim.appimage"}, "verification": {"method": "none", "policy": null, "reduced_assurance": false, "note": "no download: the local file itself is integrated (AppImage magic-byte check only)"}, "destination": {"folder": "/home/user/AppImages", "filename": "neovim.appimage", "path": "/home/user/AppImages/neovim.appimage"}, "app": {"name": "Neovim", "version": "v0.11.3"}, "already_integrated": false, "name_conflict": false, "advisory": true}
 ```
 
 ### `--remove <target> --yes --json` (success)
@@ -1179,20 +1309,33 @@ meaning, so readers that ignore unknown keys are unaffected
 | `$XDG_DATA_HOME/Trash/{files,info}` | FreeDesktop trash used by `--remove` |
 | `~/AppImages` (managed folder) | Integrated AppImages |
 | `~/AppImages/.icons` | Extracted icons (referenced by absolute path in the desktop entry) |
-| `$XDG_CONFIG_HOME/io.github.glasschan.appimage/settings.json` | User settings |
-| `$XDG_CONFIG_HOME/io.github.glasschan.appimage/apps.ini` | Per-app metadata (`[app.<md5>]`) and update sources (`[app.<md5>.update_manager]`, `manager` + config keys, booleans stored as `true`/`false`), INI format compatible with GearLever |
-| `$XDG_CONFIG_HOME/io.github.glasschan.appimage/updates-state.json` | Per-app pending-update record (desktop id falls back to the AppImage basename), one entry per app: `{"signature": "<available_version>|<download_size>", "installable": true \| false \| null, "path": "<absolute AppImage path>", "version": "<release version the source named, "" when it names none>"}`. An entry present means a pending release is known for that app; a legacy plain-signature entry is still read as pending, with no version and no verdict. Written by `--list-updates` and `--fetch-updates` (merged per app, never rebuilt wholesale) and retired by a successful `--update` |
-| `$XDG_STATE_HOME/io.github.glasschan.appimage/jobs/` | Background job documents (`<desktop id stem>.json`) and their size-capped logs (`<stem>.log`) written by `--update --async` |
+| `$XDG_CONFIG_HOME/io.github.glasschan.appimage/settings.json` | User settings (written 0600; `settings.json.lock` is its cross-process `flock` sibling, 0600) |
+| `$XDG_CONFIG_HOME/io.github.glasschan.appimage/apps.ini` | Per-app metadata (`[app.<md5>]`: `name`, `file_path`, `appimage_path`, `desktop_file_path`, `icon_path`, `default_exec_arguments`, `version` — the recorded `X-AppImage-Version` used to restore a clobbered desktop entry — and `launch_backend_dir` — where the entry-point `Exec` was built) and update sources (`[app.<md5>.update_manager]`, `manager` + config keys, booleans stored as `true`/`false`), INI format compatible with GearLever; written 0600, with an `apps.ini.lock` `flock` sibling (0600) |
+| `$XDG_CONFIG_HOME/io.github.glasschan.appimage/updates-state.json` | Per-app pending-update record (desktop id falls back to the AppImage basename), one entry per app: `{"signature": "<available_version>|<download_size>", "installable": true \| false \| null, "path": "<absolute AppImage path>", "version": "<release version the source named, "" when it names none>"}`. An entry present means a pending release is known for that app; a legacy plain-signature entry is still read as pending, with no version and no verdict. Written by `--list-updates` and `--fetch-updates` (merged per app, never rebuilt wholesale, under the `updates-state.json.lock` sibling) and retired by a successful `--update`; written 0600 |
+| `$XDG_STATE_HOME/io.github.glasschan.appimage/install.lock` | Plugin-wide exclusive `flock` serializing install plan/commit (destination naming, artifact writes, apps.ini record) and explicit entry repairs (`--repair-entries`, `list_installed(repair=True)`). The state directory is created 0700 and the lock file 0600 |
+| `$XDG_STATE_HOME/io.github.glasschan.appimage/jobs/` | Background job documents (`<desktop id stem>.json`) and their size-capped logs (`<stem>.log`) written by `--update --async`; directory 0700, documents/logs 0600. A job log is also the exclusive update claim (see `--update --async`) |
 | `$XDG_STATE_HOME/io.github.glasschan.appimage/sanitized-icons.json` | Per-icon verdict registry of the display gate (ticket #62): `{ "<absolute icon path>": {"v": <SANITIZER_VERSION>, "s": <size>, "m": <mtime_ns>} }`. An entry means the sanitiser version `v` proved that exact file (size + mtime_ns matched); the listing re-proves anything else and rewrites refused-but-sanitisable icons in place. Best-effort bookkeeping — missing/corrupt file costs a re-verification, never an error |
 | `$XDG_STATE_HOME/io.github.glasschan.appimage/last-sweep` | The janitor throttle marker, JSON `{"v": <SANITIZER_VERSION>, "at": <epoch>}`, stamped **after** a completed sweep — an interrupted sweep leaves the old marker so the next poll re-sweeps. The throttle holds only when `v` names the current sanitiser and `at` is inside the 300 s window; a legacy bare-float marker reads as version 0 (one forced re-sweep), and a missing/corrupt/future marker still sweeps |
 
 ### XDG override behaviour (required for tests/sandboxes)
 
-`XDG_DATA_HOME` and `XDG_CONFIG_HOME` are always honoured. The managed
-folder is `$HOME/AppImages` (like GearLever's default) and follows `$HOME`;
-it can be overridden with `appimages_default_folder` in `settings.json`
-(`~` is expanded). Tests isolate everything by setting `XDG_DATA_HOME`,
-`XDG_CONFIG_HOME` and `HOME` to sandbox directories.
+`XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are always
+honoured. The managed folder is `$HOME/AppImages` (like GearLever's
+default) and follows `$HOME`; it can be overridden with
+`appimages_default_folder` in `settings.json` (`~` is expanded). Tests
+isolate everything by setting `XDG_DATA_HOME`, `XDG_CONFIG_HOME`,
+`XDG_STATE_HOME` and `HOME` to sandbox directories.
+
+### File permissions
+
+Where implemented, plugin state and sensitive data are private:
+`settings.json`, `apps.ini`, `updates-state.json`, job documents and job
+logs are written 0600, lock files are 0600, and the plugin state dir /
+`jobs/` are created 0700 (best-effort `chmod`). Generated desktop entries
+stay 0644 so the launcher can read them; the best-effort bookkeeping
+files (`sanitized-icons.json`, `last-sweep`) follow `atomic_write`'s
+default mode. Config parent directories created by plain `makedirs` are
+not force-chmodded.
 
 ### settings.json keys (all optional, all writable via `--set-setting`)
 
@@ -1281,8 +1424,9 @@ X-AppImage-Name=Neovim
   Remove's existing three-artifact removal (AppImage + .desktop + icon)
   covers everything the integrate created.
 - `[Desktop Action ...]` groups are preserved and rewritten to the
-  managed path through the same entry point (no env prefix — actions
-  never carried one).
+  managed path through the same entry point; each action keeps its own
+  env assignments (the action's `env_variables`; `DESKTOPINTEGRATION=1`
+  is not injected for actions).
 - Locale keys (`Name[xx]`, `Comment[xx]`, ...) are preserved verbatim.
 - Writes are atomic (`tempfile` + `os.replace`), mode 0644.
 - A REPLACE update rewrites the same files in place (same AppImage filename

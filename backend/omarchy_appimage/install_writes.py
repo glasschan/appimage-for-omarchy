@@ -5,6 +5,8 @@
 # the O_NOFOLLOW source open) and the one naming rule. provider.py
 # re-exports them.
 
+import contextlib
+import fcntl
 import os
 import stat
 import tempfile
@@ -14,7 +16,7 @@ from .utils import remove_special_chars
 
 
 def _resolve_install_names(source_basename: str, desktop_name, version: str,
-                           existing_names) -> tuple:
+                           existing_names, taken_desktop_ids=None) -> tuple:
     """Install filename + desktop/icon prefix for a new app, with
     GearLever's conflict suffixing (never overwrite an existing app).
 
@@ -41,11 +43,18 @@ def _resolve_install_names(source_basename: str, desktop_name, version: str,
     app_name_without_ext = remove_special_chars(appimage_filename).lower()
     appimage_filename = app_name_without_ext
 
+    taken_desktop_ids = set(taken_desktop_ids or ())
+
+    def _is_taken(candidate: str) -> bool:
+        if candidate in existing_names:
+            return True
+        return os.path.splitext(candidate)[0] in taken_desktop_ids
+
     i = 0
 
-    # if there is already an app with the same name,
-    # we try not to overwrite
-    while appimage_filename in existing_names:
+    # if there is already an app (or a desktop entry) with the same name,
+    # we try not to overwrite / shadow it
+    while _is_taken(appimage_filename):
         if i == 0 and version:
             appimage_filename = (app_name_without_ext + '_'
                                  + remove_special_chars(
@@ -57,6 +66,77 @@ def _resolve_install_names(source_basename: str, desktop_name, version: str,
         i += 1
 
     return appimage_filename, os.path.splitext(appimage_filename)[0]
+
+
+def _taken_desktop_ids() -> set:
+    """Desktop ids already present in the user applications dir or any
+    XDG_DATA_DIRS applications dir (system entries we must not shadow).
+
+    Desktop entries this plugin owns are not collisions: re-integrating or
+    repairing an app must reuse its own id instead of suffixing it. Ownership
+    is proven by an apps.ini record for the desktop file or by an Exec in
+    this plugin's entry-point shape; unowned entries stay taken."""
+    from . import constants, launch
+    from .desktop_entry import DesktopEntry
+    from .ini_config import Config
+
+    owned_ids = set()
+    for _section_key, record in Config.iter_app_records():
+        desktop_path = record.get('desktop_file_path', '') or ''
+        if desktop_path.endswith('.desktop'):
+            owned_ids.add(os.path.basename(desktop_path)[:-8])
+
+    dirs = [constants.user_applications_dir()]
+    for root in constants.xdg_data_dirs():
+        dirs.append(os.path.join(root, 'applications'))
+    taken = set()
+    for directory in dirs:
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith('.desktop'):
+                continue
+            desktop_id = name[:-8]
+            if desktop_id in owned_ids:
+                continue
+            desktop_path = os.path.join(directory, name)
+            if not os.path.exists(desktop_path):
+                continue
+            try:
+                entry = DesktopEntry(path=desktop_path)
+                if launch.parse_entry_point_exec(entry.getExec()) is not None:
+                    continue
+            except (OSError, ValueError):
+                pass
+            taken.add(desktop_id)
+    return taken
+
+
+@contextlib.contextmanager
+def _install_lock():
+    """Plugin-wide install lock: serializes plan+commit (cross-process)
+    so two integrations cannot choose and overwrite the same destination."""
+    from . import constants
+    lock_dir = constants.plugin_state_dir()
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    lock_path = os.path.join(lock_dir, 'install.lock')
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                break
+            except InterruptedError:
+                continue
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 # Public alias for cross-module callers: the preview's destination block
@@ -112,14 +192,22 @@ def _replace_destination(dest: str, mode: int, write_body, before_replace=None):
         raise
 
 
-def _atomic_install(src: str, dest: str, mode: int, before_replace=None):
-    """Descriptor-safe install of `src` at `dest`.
+def _source_identity(stat_result) -> tuple:
+    return (stat_result.st_dev, stat_result.st_ino,
+            stat_result.st_size, stat_result.st_mtime_ns)
 
-    The source is the user's own chosen file: its final component is
-    resolved with realpath first (following a symlink there is correct),
-    then opened O_NOFOLLOW. The bytes are written by
-    `_replace_destination`, which owns the temp-file/replace dance and
-    the `before_replace` hook."""
+
+def _atomic_install_verified(src: str, dest: str, mode: int,
+                             source_identity=None, before_replace=None):
+    """`_atomic_install` plus source-identity verification.
+
+    The plan-time `(dev, ino, size, mtime_ns)` is checked on the SAME
+    descriptor that is read into the destination (before and after the
+    copy), so a source swapped or modified between plan and commit is
+    refused instead of being installed."""
+    expected = tuple(source_identity) if source_identity is not None \
+        else None
+
     def _copy_source(out):
         # O_NONBLOCK keeps a planted FIFO from blocking the open — the
         # regular-file check below rejects it right after (regular
@@ -127,12 +215,21 @@ def _atomic_install(src: str, dest: str, mode: int, before_replace=None):
         src_fd = os.open(os.path.realpath(src),
                          os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            if not stat.S_ISREG(os.fstat(src_fd).st_mode):
+            st = os.fstat(src_fd)
+            if not stat.S_ISREG(st.st_mode):
                 raise InternalError(f'source is not a regular file: {src}')
+            if expected is not None and _source_identity(st) != expected:
+                raise InternalError(
+                    f'source file changed after it was planned: {src}')
             with os.fdopen(src_fd, 'rb') as f:
                 src_fd = None  # the fdopen context owns it now
                 for chunk in iter(lambda: f.read(1 << 20), b''):
                     out.write(chunk)
+                st_after = os.fstat(f.fileno())
+            if expected is not None \
+                    and _source_identity(st_after) != expected:
+                raise InternalError(
+                    f'source file changed while it was being copied: {src}')
         finally:
             if src_fd is not None:
                 try:
@@ -141,6 +238,12 @@ def _atomic_install(src: str, dest: str, mode: int, before_replace=None):
                     pass
 
     _replace_destination(dest, mode, _copy_source, before_replace)
+
+
+def _atomic_install(src: str, dest: str, mode: int, before_replace=None):
+    """Descriptor-safe install of `src` at `dest` (signature pinned)."""
+    _atomic_install_verified(src, dest, mode, None,
+                             before_replace=before_replace)
 
 
 def _atomic_write_bytes(data: bytes, dest: str, mode: int):

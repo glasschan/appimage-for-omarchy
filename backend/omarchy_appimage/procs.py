@@ -55,6 +55,10 @@ _STUCK_OUTCOMES = (_OUTCOME_NOT_PERMITTED, _OUTCOME_SIGNAL_FAILED)
 # survived (a false "survived" would refuse a legitimate update).
 _SIGKILL_SETTLE_SECONDS = 1.0
 
+# Ancestry walks are bounded: a pid table can never be this deep, and a
+# hostile/racy fake probe must not spin forever.
+_MAX_PPID_HOPS = 4096
+
 
 def _parse_ps_exe_lines(text: str) -> list:
     """Parse `ps -eo pid=,exe=` output into (pid, exe) pairs.
@@ -141,6 +145,26 @@ class _SystemProbe:
         fields = rest.split()
         return fields[0] if fields else None
 
+    def ppid_for(self, pid: int):
+        """The /proc/<pid>/stat parent pid, or None when absent or
+        unreadable. Same comm-splitting rule as state_for."""
+        try:
+            with open(os.path.join(self.proc_root, str(pid), 'stat'),
+                      'r', encoding='utf-8', errors='replace') as f:
+                data = f.read()
+        except OSError:
+            return None
+        _head, sep, rest = data.rpartition(')')
+        if not sep:
+            return None
+        fields = rest.split()
+        if len(fields) < 2:
+            return None
+        try:
+            return int(fields[1])
+        except ValueError:
+            return None
+
     def signal(self, pid: int, sig: int):
         os.kill(pid, sig)
 
@@ -217,6 +241,80 @@ def _under(path: str, mount_points) -> bool:
                for mount in mount_points)
 
 
+def _ppid_for(probe, pid: int):
+    """Ask the probe for a pid's parent; probes without the method (or
+    an unreadable stat entry) cannot prove ancestry, so return None."""
+    fn = getattr(probe, 'ppid_for', None)
+    if fn is None:
+        return None
+    try:
+        value = fn(pid)
+    except (OSError, ValueError, TypeError):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _has_parent_ancestor(probe, pid: int, parents: set) -> bool:
+    """True when `pid` descends from one of `parents` via the live
+    /proc/<pid>/stat ppid chain."""
+    if not parents:
+        return False
+    if pid in parents:
+        return True
+    seen = set()
+    current = pid
+    for _ in range(_MAX_PPID_HOPS):
+        if current in seen:
+            return False
+        seen.add(current)
+        ppid = _ppid_for(probe, current)
+        if ppid is None or ppid <= 0:
+            return False
+        if ppid in parents:
+            return True
+        current = ppid
+    return False
+
+
+def _attribute_processes(appimage_path: str, probe):
+    """Return (parents, children, proof_mounts) for one AppImage.
+
+    With one matching mount every process under it is attributed to this
+    AppImage, preserving the original rule. With several same-basename
+    mounts the basename proves nothing, so children must descend from a
+    proven parent pid and only the mounts hosting those children remain
+    proven; with no proven parent no child is attributed at all."""
+    mounts = _mount_points(probe.mounts(), appimage_path)
+    wanted = os.path.realpath(appimage_path)
+    parents, candidates = [], []
+    for pid, exe in iter_processes(probe=probe):
+        if _is_own_exe(exe, wanted):
+            parents.append(pid)
+        elif _under(exe, mounts):
+            candidates.append((pid, exe))
+
+    if len(mounts) <= 1:
+        return (sorted(parents),
+                sorted(pid for pid, _exe in candidates), mounts)
+    if not parents:
+        return sorted(parents), [], []
+
+    parent_set = set(parents)
+    children = []
+    proof_mounts = []
+    for pid, exe in candidates:
+        if not _has_parent_ancestor(probe, pid, parent_set):
+            continue
+        children.append(pid)
+        for mount in mounts:
+            if mount not in proof_mounts and _under(exe, [mount]):
+                proof_mounts.append(mount)
+    return sorted(parents), sorted(children), proof_mounts
+
+
 def pids_for(appimage_path: str, probe=None) -> dict:
     """{'parent': [pid...], 'children': [pid...]} for one AppImage.
 
@@ -225,21 +323,18 @@ def pids_for(appimage_path: str, probe=None) -> dict:
     attributes to this AppImage, the helpers running out of the FUSE
     mount, which killing only the parent would leave orphaned.
 
-    Both lists are sorted, and an unreadable process list or stale mount
-    entry yields empty lists."""
+    When several mounts share the AppImage's basename, children are only
+    those tied to a proven parent through /proc/<pid>/stat ppid ancestry;
+    with no proven parent the ambiguous mounts yield no children. Both
+    lists are sorted, and an unreadable process list or stale mount entry
+    yields empty lists."""
     empty = {'parent': [], 'children': []}
     if not appimage_path:
         return empty
 
     probe = _probe_or_default(probe)
-    mounts = _mount_points(probe.mounts(), appimage_path)
-    wanted = os.path.realpath(appimage_path)
-    parents, children = [], []
-    for pid, exe in iter_processes(probe=probe):
-        if _is_own_exe(exe, wanted):
-            parents.append(pid)
-        elif _under(exe, mounts):
-            children.append(pid)
+    parents, children, _proof_mounts = _attribute_processes(
+        appimage_path, probe)
     return {'parent': sorted(parents), 'children': sorted(children)}
 
 
@@ -292,12 +387,15 @@ def quit_app(appimage_path: str, *,
     'signal-failed', 'identity-changed'. `survived` lists pids still
     there afterwards; the caller refuses to replace their file."""
     probe = _probe_or_default(probe)
-    found = pids_for(appimage_path, probe=probe)
+    if appimage_path:
+        parents, children, mounts = _attribute_processes(
+            appimage_path, probe)
+        wanted = os.path.realpath(appimage_path)
+    else:
+        parents, children, mounts, wanted = [], [], [], ''
     # de-duplicated, parent first: the process the user sees leads the
     # round, its helpers follow in the same one
-    targets = list(dict.fromkeys(found['parent'] + found['children']))
-    mounts = _mount_points(probe.mounts(), appimage_path)
-    wanted = os.path.realpath(appimage_path)
+    targets = list(dict.fromkeys(parents + children))
 
     outcomes = {}
     signalled = []

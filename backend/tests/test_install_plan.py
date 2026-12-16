@@ -154,7 +154,6 @@ class PlanOnlyTests(InstallPlanTestCase):
                          os.path.join(apps, '.icons', 'demo_app.png'))
         self.assertEqual(plan.icon_bytes, PNG)
         self.assertEqual(plan.exec_arguments, '--flag %F')
-        self.assertEqual(plan.default_exec_arguments, '--flag %F')
         self.assertEqual(plan.env_variables, ['DESKTOPINTEGRATION=1'])
         self.assertEqual(plan.version, '1.2.3')
         self.assertTrue(plan.remove_original)

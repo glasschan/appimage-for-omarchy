@@ -1,0 +1,40 @@
+# Third-party provenance and notices
+
+AppImage for Omarchy is licensed under the GNU General Public License v3.0
+(GPL-3.0); see [LICENSE](LICENSE). This file records the upstream projects
+whose code or artwork this repository derives from. It does not replace the
+license texts.
+
+## GearLever (backend logic and UI concepts)
+
+- Project: GearLever
+- Upstream source: https://github.com/mijorus/gearlever
+- Copyright: (c) mijorus
+- License: GNU GPL-3.0
+- Derivation: the backend Python logic (AppImage metadata extraction,
+  integration, update-source managers, desktop-entry and configuration
+  handling, removal) and several UI concepts are a port/derivative of
+  GearLever's GPL-3.0 source code. This repository is a modified work and is
+  distributed under the same GPL-3.0 terms.
+- Upstream revision pin: **not recorded**. The exact GearLever commit, tag
+  or date from which this port was made cannot be verified from this
+  repository's history or metadata, and no specific upstream revision is
+  claimed here. Record the upstream commit and date here when syncing or
+  revisiting the port.
+
+## Tabler Icons (bundled UI SVGs)
+
+- Project: Tabler Icons (`tabler/tabler-icons`)
+- Upstream source: https://github.com/tabler/tabler-icons
+- Upstream path: `icons/outline/<name>.svg`
+- Copyright: (c) 2020-2026 Paweł Kuna
+- License: MIT (full text in [icons/LICENSE-TABLER.md](icons/LICENSE-TABLER.md))
+- Upstream revision/version pin: **not recorded**. The bundled SVGs were
+  copied from the outline set without recording a release tag or commit;
+  no specific upstream version is claimed here.
+- Bundled icons: `arrow-up`, `cloud-download`, `cube-unfolded`, `pin`,
+  `player-play`, `plus`, `refresh`, `settings`, `trash`.
+
+  The files are kept verbatim in `icons/`. Runtime tinting substitutes
+  `currentColor` in memory (see `ThemeIcon.qml` / `lib/ThemeIconCache.js`)
+  and never rewrites the bundled files.

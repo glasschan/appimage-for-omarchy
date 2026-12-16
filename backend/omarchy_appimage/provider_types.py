@@ -49,7 +49,6 @@ class AppImageListElement():
     installed_status: InstalledStatus
     file_path: str
     trusted: bool = False
-    is_updatable_from_url = False
     env_variables: List[str] = dataclasses.field(default_factory=lambda: [])
     exec_arguments: str = ''
     desktop_entry: Optional[DesktopEntry] = None
@@ -58,8 +57,6 @@ class AppImageListElement():
     updating_from: Optional[any] = None  # AppImageListElement
     version: Optional[str] = None
     extracted: Optional[extractor.ExtractedAppImage] = None
-    local_file: Optional[bool] = None
-    external_folder: bool = False
     desktop_file_path: Optional[str] = None
     size: int = 0
 
@@ -99,8 +96,10 @@ class InstallPlan:
     icon_bytes: Optional[bytes]
     desktop_content: bytes
     exec_arguments: str
-    default_exec_arguments: str
     env_variables: List[str]
     app_config: dict
     version: str
     remove_original: bool
+    # plan-time (dev, ino, size, mtime_ns) of the source AppImage, checked
+    # on the copy fd by commit_install to close the plan/copy TOCTOU
+    source_identity: Optional[tuple] = None

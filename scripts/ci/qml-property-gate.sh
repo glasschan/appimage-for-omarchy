@@ -14,9 +14,11 @@
 #
 # This gate is the static half of the fix: every property the plugin assigns
 # to one of its OWN components (SafeTextField.qml, ThemeIcon.qml) must be
-# declared by that component (or inherited from its base type). The runtime
-# half is scripts/ci/qml-compile-check.sh, which actually compiles the QML
-# where Quickshell is available.
+# declared by that component (or inherited from its base type), and every
+# `id.member` read/write/call on a local component must name a declared
+# property, signal or function. The runtime half is
+# scripts/ci/qml-compile-check.sh, which actually compiles the QML with the
+# real Quickshell engine (CI runs it headless in a pinned Arch container).
 #
 # Dependency-free by design (PRD §2): bash + python3 stdlib only.
 set -euo pipefail
@@ -99,6 +101,8 @@ ITEM_MEMBERS = {
     'topPadding', 'bottomPadding', 'background', 'contentItem', 'Keys',
     'property', 'signal', 'readonly', 'default', 'required', 'function',
     'Connections', 'Binding', 'Number', 'Qt', 'Math', 'JSON', 'Date', 'Color',
+    'nextItemInFocusChain', 'forceActiveFocus', 'update', 'grabToImage',
+    'mapFromItem', 'mapToItem', 'contains', 'destroy', 'toString',
 }
 
 TEXTFIELD_MEMBERS = ITEM_MEMBERS | {
@@ -148,19 +152,22 @@ LOCAL_TYPES = {
     'PanelUpdates': ('PanelUpdates.qml', ITEM_MEMBERS),
     'PanelSourceEditor': ('PanelSourceEditor.qml', ITEM_MEMBERS),
     'PanelPython': ('PanelPython.qml', ITEM_MEMBERS),
+    'PanelSettings': ('PanelSettings.qml', ITEM_MEMBERS),
 }
 
 DECL_RE = re.compile(r'^\s*(?:required\s+|default\s+)*(?:readonly\s+)?'
                       r'(property|signal)\b')
-PROP_RE = re.compile(r'^\s*(?:readonly\s+)?property\s+\w+\s+(\w+)')
+PROP_RE = re.compile(r'^\s*(?:(?:default|required)\s+)?(?:readonly\s+)?'
+                     r'property\s+\w+\s+(\w+)')
 SIGNAL_RE = re.compile(r'^\s*signal\s+(\w+)')
+FUNC_RE = re.compile(r'^\s*function\s+(\w+)\s*\(')
 ASSIGN_RE = re.compile(r'^(\s*)([A-Za-z_]\w*)\s*:')
 HANDLER_RE = re.compile(r'^(\s*)on([A-Z]\w*)\s*:')
 
 
 def declared_members(path):
     text = path.read_text(encoding='utf-8')
-    props, signals = set(), set()
+    props, signals, funcs = set(), set(), set()
     for line in text.splitlines():
         m = PROP_RE.match(line)
         if m:
@@ -168,7 +175,10 @@ def declared_members(path):
         m = SIGNAL_RE.match(line)
         if m:
             signals.add(m.group(1))
-    return props, signals
+        m = FUNC_RE.match(line)
+        if m:
+            funcs.add(m.group(1))
+    return props, signals, funcs
 
 
 def block_ranges(text, type_name):
@@ -198,20 +208,97 @@ def depth_of(text, offset):
     return depth
 
 
+component_members = {}
 for type_name, (file_name, inherited) in LOCAL_TYPES.items():
     component = ROOT / file_name
     if not component.is_file():
         err('qml-property-gate', ROOT, None,
             f'local component {file_name} is missing — the gate cannot '
-            'verify assignments to it')
+            'verify assignments or id references to it')
         continue
-    own_props, own_signals = declared_members(component)
+    own_props, own_signals, own_funcs = declared_members(component)
+    component_members[type_name] = (
+        own_props | own_signals | own_funcs | inherited)
+
+file_types = {file_name: type_name
+              for type_name, (file_name, _) in LOCAL_TYPES.items()}
+stripped_by_path = {
+    path: strip_comments_and_strings(path.read_text(encoding='utf-8'))
+    for path in QML
+}
+
+
+def direct_id(text, start, end):
+    """The `id: name` declared directly by a block (not a child block)."""
+    base_depth = depth_of(text, start)
+    for m in re.finditer(r'(?<![\w.])id\s*:\s*([A-Za-z_]\w*)',
+                         text[start:end]):
+        if depth_of(text, start + m.start()) == base_depth + 1:
+            return m.group(1)
+    return None
+
+
+def root_id(text):
+    for m in re.finditer(r'(?<![\w.])id\s*:\s*([A-Za-z_]\w*)', text):
+        if depth_of(text, m.start()) == 1:
+            return m.group(1)
+    return None
+
+
+# Rule 1b: `id.member` reads, writes and calls on a local component must name
+# a member that component actually declares (or inherits). The old
+# instantiation-assignment check only saw `editInterval: ...` at the
+# instantiation site; a reference like `settingsCard.editInterval` inside
+# SettingsCard.qml passed even when the component never declared the member.
+for path in QML:
+    text = stripped_by_path[path]
+    id_types = {}
+    root_type = file_types.get(path.name)
+    if root_type in component_members:
+        ident = root_id(text)
+        if ident:
+            id_types[ident] = root_type
+    for type_name in LOCAL_TYPES:
+        if type_name not in component_members:
+            continue
+        for start, end in block_ranges(text, type_name):
+            ident = direct_id(text, start, end)
+            if ident:
+                id_types[ident] = type_name
+    for ident, type_name in sorted(id_types.items()):
+        known = component_members[type_name]
+        component_file = LOCAL_TYPES[type_name][0]
+        seen = set()
+        pattern = re.compile(
+            r'\b' + re.escape(ident) + r'\s*\.\s*([A-Za-z_]\w*)')
+        for m in pattern.finditer(text):
+            member = m.group(1)
+            if member in known:
+                continue
+            lineno = text.count('\n', 0, m.start()) + 1
+            key = (lineno, member)
+            if key in seen:
+                continue
+            seen.add(key)
+            err('qml-property-gate', path, lineno,
+                f'{ident} ({type_name}) has no member "{member}" — '
+                f'{type_name} declares no property, signal or function named '
+                f'"{member}"; declare it in {component_file} or stop '
+                f'referencing {ident}.{member} (QML reads undefined and '
+                'writes fail, so the panel silently misbehaves at runtime)')
+
+# Rule 1a: every property assigned when instantiating one of our own
+# components must be declared by that component (or inherited from its base).
+for type_name, (file_name, inherited) in LOCAL_TYPES.items():
+    if type_name not in component_members:
+        continue
+    own_props, own_signals, _ = declared_members(ROOT / file_name)
     known = own_props | own_signals | inherited
 
     for path in QML:
         if path.name == file_name:
             continue  # the component's own body may assign to itself
-        text = strip_comments_and_strings(path.read_text(encoding='utf-8'))
+        text = stripped_by_path[path]
         for start, end in block_ranges(text, type_name):
             base_depth = depth_of(text, start)
             body = text[start:end]
@@ -273,7 +360,7 @@ if errors:
     print(f'\nqml-property-gate: FAIL ({len(errors)} error(s))')
     sys.exit(1)
 print('qml-property-gate: PASS (local QML components expose every '
-      'property the plugin assigns to them)')
+      'property assigned to them and every id.member referenced on them)')
 PY
 then
   :

@@ -113,7 +113,7 @@ class LaunchExecTextTests(unittest.TestCase):
         self.assertEqual(
             launch.launch_exec_text('/apps/my app.appimage', [],
                                     ['DESKTOPINTEGRATION=1']),
-            "env DESKTOPINTEGRATION=1 '/apps/my app.appimage'")
+            'env DESKTOPINTEGRATION=1 "/apps/my app.appimage"')
 
     def test_multiple_env_vars_join_inside_the_prefix(self):
         self.assertEqual(
@@ -126,14 +126,36 @@ class LaunchExecTextTests(unittest.TestCase):
             launch.launch_exec_text('/a', ['--x'], []),
             '/a --x')
 
-    def test_arguments_are_joined_raw_not_requoted(self):
-        # the writer's formula joins the parsed arguments with plain
-        # spaces (the parsed tokens already carry their original shape);
-        # it must not grow shlex quoting the pre-#32 code never had
+    def test_arguments_are_desktop_quoted(self):
+        # reserved characters force double quotes; inside them backslash,
+        # double quote, dollar and backtick are escaped per the desktop spec
         self.assertEqual(
-            launch.launch_exec_text('/a', ['--x="a b"'],
+            launch.launch_exec_text('/a', ['--x=a b'],
                                     ['DESKTOPINTEGRATION=1']),
-            'env DESKTOPINTEGRATION=1 /a --x="a b"')
+            'env DESKTOPINTEGRATION=1 /a "--x=a b"')
+
+    def test_standalone_field_codes_stay_unquoted(self):
+        self.assertEqual(
+            launch.launch_exec_text('/a', ['%U', '--x', '%F'],
+                                    ['DESKTOPINTEGRATION=1']),
+            'env DESKTOPINTEGRATION=1 /a %U --x %F')
+
+    def test_reserved_characters_are_escaped_inside_double_quotes(self):
+        self.assertEqual(
+            launch.launch_exec_text('/a', ['--x="$HOME`id`"', 'back\\slash'],
+                                    []),
+            r'/a "--x=\"\$HOME\`id\`\"" "back\\slash"')
+
+    def test_spaced_arguments_round_trip_through_entry_point_parser(self):
+        text = launch.entry_point_exec_text(
+            '/my plug/backend', '/apps/my app.appimage',
+            ['--config', '/my dir/config.toml', '%U'],
+            python_executable='/usr/bin/py thon3')
+        self.assertEqual(
+            launch.parse_entry_point_exec(text),
+            {'env_variables': ['DESKTOPINTEGRATION=1'],
+             'image_path': '/apps/my app.appimage',
+             'arguments': ['--config', '/my dir/config.toml', '%U']})
 
 
 class EntryPointArgvTests(unittest.TestCase):
@@ -187,9 +209,9 @@ class EntryPointExecTextTests(unittest.TestCase):
             launch.entry_point_exec_text(
                 '/my plug/backend', '/apps/my app.appimage', [],
                 python_executable='/usr/bin/py thon3'),
-            "env DESKTOPINTEGRATION=1 '/usr/bin/py thon3' "
-            "'/my plug/backend/main.py' --exec-with-scale "
-            "'/apps/my app.appimage'")
+            'env DESKTOPINTEGRATION=1 "/usr/bin/py thon3" '
+            '"/my plug/backend/main.py" --exec-with-scale '
+            '"/apps/my app.appimage"')
 
 
 class ParseEntryPointExecTests(unittest.TestCase):
@@ -279,6 +301,18 @@ class PanelLaunchArgvTests(unittest.TestCase):
             launch.panel_launch_argv('/apps/z.appimage', '--no-sandbox %U'),
             ['env', 'DESKTOPINTEGRATION=1', '/apps/z.appimage',
              '--no-sandbox'])
+
+    def test_quoted_arguments_keep_their_spaces(self):
+        self.assertEqual(
+            launch.panel_launch_argv(
+                '/apps/z.appimage', '--config "/my dir/x" %U'),
+            ['env', 'DESKTOPINTEGRATION=1', '/apps/z.appimage',
+             '--config', '/my dir/x'])
+
+    def test_unbalanced_quote_falls_back_to_whitespace_split(self):
+        self.assertEqual(
+            launch.panel_launch_argv('/a', '--config "unclosed %U'),
+            ['env', 'DESKTOPINTEGRATION=1', '/a', '--config', '"unclosed'])
 
 
 class PanelExecScaleArgvTests(unittest.TestCase):

@@ -83,7 +83,11 @@ class OfflineCliTests(FakeXDGTestCase):
             # per-candidate verdict dict (`{"png": bool, "svg": bool}`),
             # one key per existing `.icons/<base>.<ext>` candidate; null
             # when no icon file exists.
-            'icon_safe'})
+            'icon_safe',
+            # additive: the exact extension-less icon base the backend
+            # verified for this app (null when no icon was verified), so
+            # the shell loads the directory the gate actually proved.
+            'icon_base'})
         self.assertEqual(app['name'], 'Fake App')
         self.assertEqual(app['path'], appimage)
         self.assertEqual(app['desktop_id'], 'fakeapp.desktop')

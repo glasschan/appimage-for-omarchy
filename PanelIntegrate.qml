@@ -10,6 +10,12 @@ Item {
   // The owning panel (untyped on purpose: no import cycle).
   property var panel
 
+  // In-flight preview request generation. Any close/dismiss/new request bumps
+  // it so a late backend reply can never resurrect a preview after the picker
+  // (or preview) is gone.
+  property int previewGeneration: 0
+  property bool previewRequestRunning: false
+
   function openPicker() {
     // The settings gear and Integrate close each other: two inline cards
     // would fight for width and keyboard focus.
@@ -18,23 +24,44 @@ Item {
     // A preview computed for a previous session is stale.
     clearPreview()
     panel.pickerOpen = true
+    // Focus the path field so typing edits it instead of firing single-letter
+    // panel shortcuts; the Loader needs the next event-loop turn to exist.
+    Qt.callLater(function() {
+      if (panel.pickerOpen && panel.pickerCardRef) panel.pickerCardRef.focusField()
+    })
   }
 
   function closePicker() {
     // A browse in flight owns the card: its answer lands in pickerPath, so
     // the card must not be dismissed under the pending dialog.
-    if (panel.modelApi.state.busy.pick) return
+    if (panel.modelApi.snapshot().busy.pick) return
     panel.pickerOpen = false
     clearPreview()
+    // The Loader-destroyed field may never deliver activeFocusChanged(false).
+    panel.textFieldFocusCount = 0
+    // Return keyboard ownership so a second Escape reaches the key catcher.
+    Qt.callLater(function() {
+      if (panel.opened && !panel.pickerOpen && panel.keyCatcherRef) {
+        panel.keyCatcherRef.forceActiveFocus()
+      }
+    })
+  }
+
+  // Drop card state and invalidate every in-flight preview request. Never
+  // resets busyPreview while a request is actually running: its callback owns
+  // that flag until the backend answers.
+  function invalidatePreview() {
+    previewGeneration++
+    panel.previewOpen = false
+    panel.previewDoc = null
+    panel.previewInput = ""
   }
 
   // Preview lifecycle. clearPreview resets all card state and never calls the
   // backend or touches the store: dismissing has zero side effects.
   function clearPreview() {
-    panel.previewOpen = false
-    panel.busyPreview = false
-    panel.previewDoc = null
-    panel.previewInput = ""
+    invalidatePreview()
+    if (!previewRequestRunning) panel.busyPreview = false
   }
 
   // Step 1 of the flow: ask the backend what --integrate WOULD do. The preview
@@ -43,25 +70,51 @@ Item {
   function requestPreview(path) {
     var trimmed = String(path || "").trim()
     if (trimmed === "") return
-    if (panel.modelApi.state.busy.integrate || panel.busyPreview) return
+    if (panel.modelApi.snapshot().busy.integrate || panel.busyPreview) return
     if (panel.backendCommand.length === 0) {
       panel.modelApi.setError(panel.strings.backendMissing)
-      panel.syncFromModel()
       return
     }
     // Same input, card already showing it: nothing to refresh.
     if (panel.previewOpen && panel.previewInput === trimmed) return
     panel.modelApi.clearError()
+    // A new request supersedes any shown preview and invalidates in-flight
+    // answers from an older request.
+    panel.previewOpen = false
+    panel.previewDoc = null
+    panel.previewInput = ""
+    var generation = ++previewGeneration
+    previewRequestRunning = true
     panel.busyPreview = true
-    panel.syncFromModel()
     panel.callBackend(["--preview-integrate", trimmed, "--json"],
         { timeoutMs: panel.previewTimeoutMs }, function(result) {
-      panel.busyPreview = false
+      // Whatever happened to the picker, this request has now finished and
+      // owns the busy flag until exactly here.
+      if (previewRequestRunning) {
+        previewRequestRunning = false
+        panel.busyPreview = false
+      }
+      // Closed, dismissed, or superseded: ignore the answer entirely so a
+      // late preview cannot come back and get confirmed by Enter.
+      if (generation !== previewGeneration || !panel.pickerOpen) {
+        panel.tryConsumePendingDrop()
+        // Reopened picker while the old request was still running: its field
+        // was disabled at open time, so give it focus now that preview busy
+        // cleared.
+        if (panel.pickerOpen && !panel.busyPreview) {
+          Qt.callLater(function() {
+            if (panel.pickerOpen && !panel.busyPreview) {
+              panel.pickerCardRef.focusField()
+            }
+          })
+        }
+        return
+      }
       // The path moved on while the call ran: the answer is stale, drop it
       // silently. Otherwise the card could preview one path while Confirm
       // installs another.
       if (String(panel.pickerPath).trim() !== trimmed) {
-        panel.syncFromModel()
+        panel.tryConsumePendingDrop()
         return
       }
       if (result.ok) {
@@ -72,19 +125,22 @@ Item {
           panel.previewOpen = true
           panel.modelApi.clearError()
         } else {
-          clearPreview()
-          panel.modelApi.setError(parsed.error)
+          invalidatePreview()
+          panel.modelApi.setError(panel.friendlyParseError(parsed.error))
         }
       } else {
-        clearPreview()
+        invalidatePreview()
         panel.reportFailure(result, "preview")
       }
-      panel.syncFromModel()
       // The confirm step owns the keyboard (Enter confirms, Escape
       // dismisses): pull focus back to the panel-level key catcher.
       Qt.callLater(function() {
-        if (panel.opened && panel.keyCatcherRef) panel.keyCatcherRef.forceActiveFocus()
+        if (panel.opened && panel.keyCatcherRef && generation === previewGeneration
+            && panel.pickerOpen) panel.keyCatcherRef.forceActiveFocus()
       })
+      // busyPreview just cleared without necessarily changing the store;
+      // give a parked bar-widget drop its chance to start.
+      panel.tryConsumePendingDrop()
     })
   }
 
@@ -94,19 +150,21 @@ Item {
   function confirmPreview() {
     if (!panel.previewOpen || panel.busyPreview) return
     // The pick-busy invariant applies to the keyboard's confirm path too.
-    if (panel.modelApi.state.busy.integrate || panel.modelApi.state.busy.pick) return
+    var storeBusy = panel.modelApi.snapshot().busy
+    if (storeBusy.integrate || storeBusy.pick) return
     clearPreview()
     panel.integratePath(panel.pickerPath)
   }
 
-  // Esc / Cancel: back to the picker, nothing was run, nothing changed.
+  // Esc / Cancel: back to the picker, nothing was run, nothing changed. Also
+  // invalidates any in-flight preview request.
   function dismissPreview() {
-    if (!panel.previewOpen) return
     clearPreview()
     // Hand focus back to the path field so the user can edit what they
     // typed (formEditing re-blocks the key catcher while it holds focus).
+    if (!panel.pickerOpen || panel.busyPreview) return
     Qt.callLater(function() {
-      if (panel.pickerOpen) panel.pickerCardRef.focusField()
+      if (panel.pickerOpen && !panel.busyPreview) panel.pickerCardRef.focusField()
     })
   }
 
@@ -132,17 +190,16 @@ Item {
   // its own 600 s deadline. A busy browse is a no-op, so the dialog can never
   // stack.
   function browseForFile() {
-    if (panel.modelApi.state.busy.pick) return
-    if (panel.modelApi.state.busy.integrate) return
+    var storeBusy = panel.modelApi.snapshot().busy
+    if (storeBusy.pick) return
+    if (storeBusy.integrate) return
     if (panel.backendCommand.length === 0) {
       panel.modelApi.setError(panel.strings.backendMissing)
-      panel.syncFromModel()
       return
     }
     panel.modelApi.clearError()
     panel.modelApi.setBusy("pick", true)
     panel.modelApi.setStatus(panel.strings.pickerBrowsing)
-    panel.syncFromModel()
     panel.callBackend(["--pick-file", "--json"], { timeoutMs: panel.pickTimeoutMs },
         function(result) {
       panel.modelApi.setBusy("pick", false)
@@ -158,7 +215,6 @@ Item {
           if (panel.previewOpen && pick.path.trim() !== panel.previewInput) {
             dismissPreview()
           }
-          panel.syncFromModel()
           focusPickerField()
           requestPreview(pick.path)
           return
@@ -172,12 +228,11 @@ Item {
             : panel.strings.pickerUnavailable)
         } else {
           panel.modelApi.setError(pick.result === "error" && pick.error !== ""
-            ? pick.error : panel.strings.pickerPickFailed)
+            ? panel.friendlyParseError(pick.error) : panel.strings.pickerPickFailed)
         }
       } else {
         panel.reportFailure(result, "pick-file")
       }
-      panel.syncFromModel()
     })
   }
 
@@ -198,7 +253,9 @@ Item {
   // field fill mid-call could only produce an answer the stale-drop logic
   // would throw away.
   function dropBusy() {
-    return panel.modelApi.isBusy() || panel.busyPreview || panel.settingsBusy || panel.sourceBusy
+    return panel.modelApi.isBusy() || panel.busyPreview
+      || (panel.settingsCtlRef && panel.settingsCtlRef.settingsBusy)
+      || panel.sourceBusy
   }
 
   // The shared handoff. openPicker() closes the settings/source cards and
@@ -221,12 +278,10 @@ Item {
       // reason "empty" means nothing usable was dropped at all — silent.
       if (conv.reason === "not-file") panel.modelApi.setStatus(panel.strings.dropNotFile)
       else if (conv.reason === "no-appimage") panel.modelApi.setStatus(panel.strings.dropNoAppImage)
-      panel.syncFromModel()
       return
     }
     if (dropBusy()) {
       panel.modelApi.setStatus(panel.strings.dropBusy)
-      panel.syncFromModel()
       return
     }
     seedDropPreview(conv.path, conv.ignored)

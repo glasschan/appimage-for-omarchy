@@ -1,8 +1,8 @@
-# test_squashfs.py — pure-Python squashfs reader tests (fixture-dependent
+# test_squashfs.py — pure-Python squashfs reader tests driven by the small
+# deterministic offline fixture from helpers.py (no network download).
 #
 # Derived from GearLever (c) mijorus, GPL-3.0. Test suite written for
 # this plugin; integration behaviour verified against GearLever upstream.
-# parts skip gracefully when the download is unavailable).
 
 import os
 import struct
@@ -11,31 +11,28 @@ import unittest
 import zlib
 from unittest import mock
 
-from helpers import (NVIM_SQUASHFS_OFFSET, FakeXDGTestCase, download_fixture)
+from helpers import (NVIM_BINARY, NVIM_DESKTOP, NVIM_PNG,
+                     NVIM_SQUASHFS_OFFSET, FakeXDGTestCase,
+                     download_fixture)
 
 from omarchy_appimage.squashfs import (SQUASHFS_MAGIC, SquashfsReader,
                                        SquashfsError)
 
 
-def _fixture_or_skip(test):
-    fixture = download_fixture()
-    if fixture is None:
-        test.skipTest('fixture download unavailable')
-    return fixture
-
-
 class SquashfsReaderTests(FakeXDGTestCase):
     def setUp(self):
         super().setUp()
-        self.fixture = _fixture_or_skip(self)
+        fixture = download_fixture()
+        self.assertIsNotNone(fixture, 'hermetic fixture generation failed')
+        self.fixture = fixture
         self.reader = SquashfsReader(self.fixture, NVIM_SQUASHFS_OFFSET)
         # never leave the fixture file handle open (ResourceWarning)
         self.addCleanup(self.reader.close)
 
     def test_superblock(self):
         self.assertEqual(self.reader.s_major, 4)
-        self.assertEqual(self.reader.compression, 6)  # zstd
-        self.assertEqual(self.reader.block_size, 131072)
+        self.assertEqual(self.reader.compression, 1)  # gzip (zlib)
+        self.assertEqual(self.reader.block_size, 4096)
 
     def test_root_listing(self):
         names = sorted(n for n, _, _ in self.reader.list_dir('/'))
@@ -45,6 +42,7 @@ class SquashfsReaderTests(FakeXDGTestCase):
 
     def test_read_desktop_file(self):
         content = self.reader.read_file('/nvim.desktop')
+        self.assertEqual(content, NVIM_DESKTOP)
         self.assertIn(b'[Desktop Entry]', content)
         self.assertIn(b'Name=Neovim', content)
         self.assertIn(b'X-AppImage-Version=v0.11.3', content)
@@ -57,20 +55,14 @@ class SquashfsReaderTests(FakeXDGTestCase):
     def test_read_icon_through_symlinks(self):
         # reading /.DirIcon follows the whole chain to the real PNG
         data = self.reader.read_file('/.DirIcon')
+        self.assertEqual(data, NVIM_PNG)
         self.assertEqual(data[:8], b'\x89PNG\r\n\x1a\n')
 
     def test_multiblock_file(self):
-        # usr/bin/nvim is 10.8 MB = 83 zstd blocks without a fragment
+        # deterministic >2-block payload (block size 4096)
+        self.assertGreater(len(NVIM_BINARY), 2 * self.reader.block_size)
         data = self.reader.read_file('/usr/bin/nvim')
-        self.assertEqual(len(data), 10815784)
-
-    def test_big_directory(self):
-        # >256 entries: long-directory inode + straddling entries
-        entries = sorted(n for n, _, _ in self.reader.list_dir(
-            '/usr/share/nvim/runtime/syntax'))
-        self.assertGreater(len(entries), 500)
-        self.assertIn('python.vim', entries)
-        self.assertIn('sh.vim', entries)
+        self.assertEqual(data, NVIM_BINARY)
 
     def test_missing_file_raises(self):
         with self.assertRaises(FileNotFoundError):

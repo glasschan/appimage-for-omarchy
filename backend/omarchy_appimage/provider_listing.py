@@ -10,11 +10,13 @@ import filecmp
 import logging
 import os
 import shlex
+import sys
 from types import SimpleNamespace
 
 from . import constants, elf, launch, settings
 from .desktop_entry import DesktopEntry
 from .ini_config import Config
+from .install_writes import _install_lock
 from .provider_types import AppImageListElement, InstalledStatus, InternalError
 from .utils import extract_terminal_arguments, is_app_running
 
@@ -31,9 +33,27 @@ class ListingMixin:
         default_args = (record or {}).get('default_exec_arguments', '') or ''
         if not default_args.strip():
             return ''
-        return ' '.join(shlex.split(default_args))
+        try:
+            return shlex.join(shlex.split(default_args))
+        except ValueError as e:
+            logging.warning('could not parse recorded Exec arguments: %s', e)
+            return ''
 
-    def list_installed(self) -> list:
+    def list_installed(self, repair: bool = False) -> list:
+        """List integrated apps. Read-only by default: clobbered entries
+        are recovered from apps.ini for display, but desktop/apps.ini
+        repairs only run when the caller explicitly asks (`repair=True` or
+        `repair_entries()`), never from the panel's 10 s poll.
+
+        A repair pass runs under the plugin-wide install lock: it rewrites
+        desktop entries and apps.ini records that installs also touch."""
+        if not repair:
+            return self._list_installed(repair=False)
+        with _install_lock():
+            return self._list_installed(repair=True)
+
+    def _list_installed(self, repair: bool) -> list:
+        self._repaired_this_pass = []
         default_folder_path = self._get_appimages_default_destination_path()
         manage_from_outside = settings.load_settings()[
             'manage_files_outside_default_folder']
@@ -83,22 +103,33 @@ class ListingMixin:
                 if not entry.getName():
                     continue
 
+                recorded = desktop_to_config.get(desktop_path)
                 exec_location = entry.getTryExec()
                 # The entry-point shape (`env ... python main.py
                 # --exec-with-scale <image> [args]`) is parsed by the launch
                 # module, which recovers the image's own arguments verbatim.
                 # Anything else (a legacy raw-image Exec, or an
                 # app-clobbered entry) falls back to the heuristic
-                # GearLever parser.
-                entry_point = launch.parse_entry_point_exec(entry.getExec())
-                if entry_point is not None:
-                    exec_arguments = ' '.join(entry_point['arguments'])
-                    exec_env_variables = entry_point['env_variables']
-                else:
-                    exec_command_data = extract_terminal_arguments(
+                # GearLever parser. A malformed clobbered Exec must not
+                # prevent apps.ini recovery below.
+                try:
+                    entry_point = launch.parse_entry_point_exec(
                         entry.getExec())
-                    exec_arguments = ' '.join(exec_command_data['arguments'])
-                    exec_env_variables = exec_command_data['env_vars']
+                    if entry_point is not None:
+                        exec_arguments = shlex.join(
+                            entry_point['arguments'])
+                        exec_env_variables = entry_point['env_variables']
+                    else:
+                        exec_command_data = extract_terminal_arguments(
+                            entry.getExec())
+                        exec_arguments = shlex.join(
+                            exec_command_data['arguments'])
+                        exec_env_variables = exec_command_data['env_vars']
+                except ValueError as e:
+                    logging.debug('%s: unparseable Exec: %s',
+                                  desktop_path, e)
+                    exec_arguments = ''
+                    exec_env_variables = []
                 recovered = False
 
                 if not os.path.isfile(exec_location):
@@ -106,7 +137,6 @@ class ListingMixin:
                     # mount-time binary whose /tmp/.mount_* dir was removed
                     # after the app quit. Recover from the install record if
                     # it still resolves.
-                    recorded = desktop_to_config.get(desktop_path)
                     recorded_appimage = (recorded or {}).get(
                         'appimage_path', '')
                     if (recorded_appimage
@@ -117,7 +147,7 @@ class ListingMixin:
                         exec_arguments = self._recorded_exec_arguments(
                             recorded)
                         # env vars from the clobbered entry are unreliable;
-                        # the repaired entry below restores the standard ones
+                        # the repair below restores the standard ones
                         exec_env_variables = []
                     else:
                         logging.debug('%s skipped because %s does not exist',
@@ -127,8 +157,7 @@ class ListingMixin:
                 if not exec_arguments.strip():
                     # The current desktop entry carries no arguments: fall
                     # back to the ones recorded at install time.
-                    exec_arguments = self._recorded_exec_arguments(
-                        desktop_to_config.get(desktop_path))
+                    exec_arguments = self._recorded_exec_arguments(recorded)
 
                 exec_in_default_folder = os.path.isfile(os.path.join(
                     default_folder_path, os.path.basename(exec_location)))
@@ -136,6 +165,8 @@ class ListingMixin:
                     else exec_in_default_folder
                 app_version = self._get_app_version(
                     None, desktop_entry=entry)
+                if not app_version and recorded:
+                    app_version = recorded.get('version') or ''
                 file_size = os.stat(exec_location).st_size
 
                 if exec_in_folder and self.can_install_file(exec_location):
@@ -149,20 +180,22 @@ class ListingMixin:
                         provider=self.name,
                         desktop_entry=entry,
                         trusted=True,
-                        external_folder=(not exec_in_default_folder),
                         exec_arguments=exec_arguments,
                         env_variables=exec_env_variables,
                         size=file_size,
                     )
                     list_element.architecture = None
                     output.append(list_element)
-                    if recovered:
-                        self._repair_clobbered_desktop(desktop_path,
-                                                       recorded)
-                    self._repair_entry_point_dir(
-                        desktop_path, desktop_to_config.get(desktop_path),
-                        entry, exec_location, exec_arguments,
-                        exec_env_variables)
+                    # Repairs only touch plugin-owned entries: an apps.ini
+                    # record is the ownership proof (a foreign desktop
+                    # entry with a plausible TryExec is never rewritten).
+                    if repair and recorded is not None:
+                        if recovered:
+                            self._repair_clobbered_desktop(desktop_path,
+                                                           recorded)
+                        self._repair_entry_point_dir(
+                            desktop_path, recorded, entry, exec_location,
+                            exec_arguments, exec_env_variables)
                 else:
                     logging.debug('%s skipped because %s is not a '
                                   'supported file type',
@@ -172,6 +205,24 @@ class ListingMixin:
                 logging.warning('%s: %s', desktop_path, e)
 
         return output
+
+    def repair_entries(self) -> list:
+        """Explicit repair pass for clobbered / moved entry points.
+
+        `list_installed()` stays read-only; callers that want the desktop
+        and apps.ini repairs run them through this method (or
+        `list_installed(repair=True)`). Runs under the install lock and
+        returns the installed app elements."""
+        return self.list_installed(repair=True)
+
+    def repair_entries_report(self) -> dict:
+        """Explicit repair pass under the install lock, with the desktop
+        paths actually rewritten in this pass (`repaired`). `installed`
+        carries the listing elements, same as `repair_entries()`."""
+        with _install_lock():
+            installed = self._list_installed(repair=True)
+            repaired = list(getattr(self, '_repaired_this_pass', []) or [])
+        return {'installed': installed, 'repaired': repaired}
 
     def list_stale_records(self) -> list:
         """Integration records whose .desktop file is gone.
@@ -217,12 +268,23 @@ class ListingMixin:
         appimage = recorded.get('appimage_path', '')
         icon = recorded.get('icon_path') or 'applications-other'
         default_args = recorded.get('default_exec_arguments', '') or ''
-        args = shlex.split(default_args) if default_args.strip() else []
+        try:
+            args = shlex.split(default_args) if default_args.strip() else []
+        except ValueError as e:
+            logging.warning('repair: could not parse recorded Exec '
+                            'arguments for %s: %s', desktop_path, e)
+            return
         entry.TryExec = appimage
         # the scale-aware entry point, built by the ONE launch builder with
         # the CURRENT backend directory
-        entry.Exec = shlex.join(launch.entry_point_argv(
-            constants.backend_dir(), appimage, args))
+        entry.Exec = launch.entry_point_exec_text(
+            constants.backend_dir(), appimage, args,
+            python_executable=sys.executable)
+        # restore the version apps.ini recorded when the app clobbered the
+        # desktop entry and dropped X-AppImage-Version
+        recorded_version = recorded.get('version') or ''
+        if recorded_version and not entry.get('X-AppImage-Version'):
+            entry.set_custom('X-AppImage-Version', recorded_version)
         entry.Icon = icon
         entry.write_file(desktop_path)
         # persist the backend directory this Exec was built with (the same
@@ -237,6 +299,7 @@ class ListingMixin:
                                 name=recorded.get('name', '') or ''),
                 updated)
         self._repaired_desktop_paths.add(desktop_path)
+        self._repaired_this_pass.append(desktop_path)
         logging.info('repaired clobbered desktop entry: %s', desktop_path)
 
     def _repair_entry_point_dir(self, desktop_path, recorded, entry,
@@ -278,6 +341,7 @@ class ListingMixin:
                             desktop_path, e)
             return
         self._repaired_desktop_paths.add(desktop_path)
+        self._repaired_this_pass.append(desktop_path)
         if recorded is not None:
             updated = dict(recorded)
             updated['launch_backend_dir'] = current_dir
@@ -289,13 +353,14 @@ class ListingMixin:
                      'directory: %s', desktop_path)
 
     def _integrated_appimage_paths(self) -> set:
-        """Real paths of the AppImages an installed desktop entry backs.
+        """Real paths of the AppImages this plugin owns.
 
         Read-only on purpose: `is_installed` also runs on the preview path,
-        which must never write (CONTRACT.md), so this does not go through
-        list_installed() and its entry repairs. An apps.ini record whose
-        desktop file is still on disk counts, and so does a desktop entry
-        whose TryExec names an AppImage."""
+        which must never write (CONTRACT.md). Ownership is proven either by
+        a live apps.ini record (its desktop file still on disk) or by a
+        desktop entry whose Exec parses as the plugin's own entry-point
+        shape (`launch.parse_entry_point_exec`). A third-party desktop
+        entry that merely has TryExec pointing at an AppImage is not ours."""
         paths = set()
         dangling = set()
         for _section_key, rec in Config.iter_app_records():
@@ -322,13 +387,15 @@ class ListingMixin:
                 continue
             try:
                 entry = DesktopEntry(path=desktop_path)
-                exec_location = entry.getTryExec()
+                parsed = launch.parse_entry_point_exec(entry.getExec())
             except Exception as e:
                 logging.debug('is_installed: %s unreadable: %s',
                               desktop_path, e)
                 continue
-            if exec_location:
-                paths.add(os.path.realpath(exec_location))
+            if parsed is not None:
+                image_path = parsed.get('image_path') or ''
+                if image_path:
+                    paths.add(os.path.realpath(image_path))
         return paths
 
     def is_installed(self, el: AppImageListElement) -> bool:
@@ -394,7 +461,10 @@ class ListingMixin:
         return elf.get_appimage_type(el.file_path)
 
     def get_elf_arch(self, el: AppImageListElement) -> str:
-        return elf.get_elf_arch(el.file_path)
+        try:
+            return elf.get_elf_arch(el.file_path)
+        except (OSError, ValueError):
+            return 'UNKNOWN'
 
     def create_list_element_from_file(self, file_path: str,
                                       return_new_el=False) -> AppImageListElement:
@@ -413,11 +483,13 @@ class ListingMixin:
             file_path=file_path,
             size=file_size,
             desktop_entry=None,
-            local_file=True,
             trusted=True,
         )
         el.name = _strip_appimage_ext(app_name)
-        el.architecture = self.get_elf_arch(el)
+        try:
+            el.architecture = self.get_elf_arch(el)
+        except Exception:
+            el.architecture = 'UNKNOWN'
 
         if return_new_el:
             return el

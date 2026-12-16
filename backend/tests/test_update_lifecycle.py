@@ -17,7 +17,12 @@ from contextlib import redirect_stderr, redirect_stdout
 
 from helpers import FakeXDGTestCase
 
-from omarchy_appimage import cli, jobs
+from omarchy_appimage import jobs
+from omarchy_appimage.commands.envelope import (EXIT_ERROR, OperationError,
+                                                UsageError)
+from omarchy_appimage.commands.listing import cmd_remove
+from omarchy_appimage.commands.update import cmd_update, run_update
+from omarchy_appimage.provider import InternalError
 
 
 class LifecycleTestCase(FakeXDGTestCase):
@@ -31,10 +36,10 @@ class LifecycleTestCase(FakeXDGTestCase):
         with redirect_stdout(out), redirect_stderr(err):
             try:
                 code = func(args)
-            except cli.UsageError as e:
+            except UsageError as e:
                 err.write(f'Error: {e}\n')
                 code = 2
-            except (cli.OperationError, cli.InternalError) as e:
+            except (OperationError, InternalError) as e:
                 err.write(f'Error: {e}\n')
                 code = 1
         return code, out.getvalue(), err.getvalue()
@@ -44,8 +49,8 @@ class SingleFlightTests(LifecycleTestCase):
     def test_a_held_claim_refuses_the_synchronous_update(self):
         held = jobs.open_job_log_fd('fakeapp.desktop')
         self.addCleanup(os.close, held)
-        with self.assertRaises(cli.OperationError) as caught:
-            cli.run_update(self.app)
+        with self.assertRaises(OperationError) as caught:
+            run_update(self.app)
         self.assertIn('already running', str(caught.exception))
         self.assertIn('refusing to start a second one',
                       str(caught.exception))
@@ -54,16 +59,16 @@ class SingleFlightTests(LifecycleTestCase):
         # no update source is configured, so the body fails — but with its
         # own reason, never with a claim it forgot to release
         for _ in range(2):
-            with self.assertRaises(cli.OperationError) as caught:
-                cli.run_update(self.app)
+            with self.assertRaises(OperationError) as caught:
+                run_update(self.app)
             self.assertNotIn('already running', str(caught.exception))
 
     def test_the_background_path_refuses_the_same_way(self):
         held = jobs.open_job_log_fd('fakeapp.desktop')
         self.addCleanup(os.close, held)
         code, out, _err = self.run_cmd(
-            cli.cmd_update, ['--async', self.app, '--json', '--yes'])
-        self.assertEqual(code, cli.EXIT_ERROR)
+            cmd_update, ['--async', self.app, '--json', '--yes'])
+        self.assertEqual(code, EXIT_ERROR)
         self.assertIn('refusing to start a second one', out)
 
     def test_an_unnameable_desktop_id_still_updates_synchronously(self):
@@ -72,8 +77,8 @@ class SingleFlightTests(LifecycleTestCase):
         # reason instead of blaming a claim
         self.cleanup_and_install('my app', 'My App')
         path = os.path.join(self.managed_dir, 'myapp.appimage')
-        with self.assertRaises(cli.OperationError) as caught:
-            cli.run_update(path)
+        with self.assertRaises(OperationError) as caught:
+            run_update(path)
         self.assertNotIn('already running', str(caught.exception))
 
     def cleanup_and_install(self, desktop_name, app_name):
@@ -99,8 +104,8 @@ class CrossProcessRaceTests(LifecycleTestCase):
         os.close(write_fd)
         try:
             self.assertEqual(os.read(read_fd, 4), b'held')
-            with self.assertRaises(cli.OperationError) as caught:
-                cli.run_update(self.app)
+            with self.assertRaises(OperationError) as caught:
+                run_update(self.app)
             self.assertIn('already running', str(caught.exception))
         finally:
             os.close(read_fd)
@@ -114,7 +119,7 @@ class RemovalGuardTests(LifecycleTestCase):
         self.addCleanup(writer.stop_heartbeat)
         writer.stage('downloading')
         code, _out, err = self.run_cmd(
-            cli.cmd_remove, [self.app, '--yes', '--json'])
+            cmd_remove, [self.app, '--yes', '--json'])
         self.assertEqual(code, 1)
         self.assertIn('refusing to remove it', err)
         self.assertTrue(os.path.exists(self.app))
@@ -124,7 +129,7 @@ class RemovalGuardTests(LifecycleTestCase):
         writer.finish('updated', message='done')
         self.addCleanup(writer.stop_heartbeat)
         code, _out, _err = self.run_cmd(
-            cli.cmd_remove, [self.app, '--yes', '--json'])
+            cmd_remove, [self.app, '--yes', '--json'])
         self.assertEqual(code, 0)
         self.assertFalse(os.path.exists(self.app))
 

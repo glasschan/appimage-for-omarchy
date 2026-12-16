@@ -17,11 +17,11 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 
 from . import constants
-from .utils import atomic_write
 
 JOB_SCHEMA_VERSION = 1
 
@@ -57,6 +57,20 @@ _JOB_STEM_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 
 def jobs_dir() -> str:
     return os.path.join(constants.plugin_state_dir(), 'jobs')
+
+
+def _ensure_job_dirs() -> str:
+    """Create the plugin state directory and its jobs subdirectory with
+    0700 where possible. Permissions are best effort: a filesystem that
+    refuses chmod must not make the job store unusable."""
+    path = jobs_dir()
+    for directory in (constants.plugin_state_dir(), path):
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    return path
 
 
 def is_usable_desktop_id(desktop_id) -> bool:
@@ -102,10 +116,38 @@ def read_job(desktop_id: str):
 
 
 def write_job(desktop_id: str, doc: dict):
-    """Atomically (re)write the job document (temp file + os.replace)."""
-    atomic_write(job_document_path(desktop_id),
-                 json.dumps(doc, indent=2, ensure_ascii=False,
-                            sort_keys=True).encode('utf-8'))
+    """Atomically (re)write the 0600 job document (private temp file +
+    os.replace)."""
+    path = job_document_path(desktop_id)
+    _ensure_job_dirs()
+    data = json.dumps(doc, indent=2, ensure_ascii=False,
+                      sort_keys=True).encode('utf-8')
+    fd, tmp_path = tempfile.mkstemp(prefix='.tmp-',
+                                    dir=os.path.dirname(path))
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, 'wb') as f:
+            fd = None
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def pid_alive(pid) -> bool:
@@ -176,11 +218,17 @@ def open_job_log_fd(desktop_id: str) -> int:
     start cannot wipe the log of the job still writing it. The caller owns
     the fd."""
     path = job_log_path(desktop_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    _ensure_job_dirs()
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+             | getattr(os, 'O_NOFOLLOW', 0))
+    fd = os.open(path, flags, 0o600)
     try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _truncate_log_over_cap(path)
+        _truncate_log_over_cap(fd)
     except BaseException:
         os.close(fd)
         raise
@@ -198,7 +246,7 @@ def claim_held(desktop_id: str) -> bool:
     descriptor."""
     path = job_log_path(desktop_id)
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
     except OSError:
         return False  # nothing to open: no log, so no claim
     try:
@@ -212,15 +260,15 @@ def claim_held(desktop_id: str) -> bool:
     return False
 
 
-def _truncate_log_over_cap(path: str):
-    """Drop an over-cap log to empty. Must only be called by the holder
-    of the job claim (the flock in open_job_log_fd)."""
+def _truncate_log_over_cap(fd: int):
+    """Drop an over-cap log to empty through the already-open fd. Must
+    only be called by the holder of the job claim (the flock in
+    open_job_log_fd)."""
     try:
-        if os.path.getsize(path) > JOB_LOG_MAX_BYTES:
-            with open(path, 'w'):
-                pass
+        if os.fstat(fd).st_size > JOB_LOG_MAX_BYTES:
+            os.ftruncate(fd, 0)
     except OSError as e:
-        logging.debug('could not truncate job log %s: %s', path, e)
+        logging.debug('could not truncate job log fd: %s', e)
 
 
 class JobWriter:
@@ -350,8 +398,12 @@ class JobWriter:
         this writer OWNS the claim (the flock open_job_log_fd took)."""
         try:
             path = job_log_path(self.desktop_id)
-            if os.path.getsize(path) > JOB_LOG_MAX_BYTES:
-                os.truncate(path, 0)
+            fd = os.open(path, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0))
+            try:
+                if os.fstat(fd).st_size > JOB_LOG_MAX_BYTES:
+                    os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
         except OSError as e:
             # a state dir that vanished mid-job must not kill the job
             logging.debug('could not cap job log: %s', e)

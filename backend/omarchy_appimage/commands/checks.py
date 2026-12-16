@@ -16,7 +16,7 @@ import logging
 import os
 import sys
 
-from .. import constants, net, procs, settings
+from .. import constants, procs, settings
 from ..updaters import UpdateManagerChecker
 from ..utils import run_command
 from .envelope import (EXIT_ERROR, EXIT_OK, OperationError, UsageError,
@@ -124,6 +124,19 @@ def _check_updates():
     return outcomes, installed_keys
 
 
+def _sweep_offline(outcomes: list) -> bool:
+    """True when at least one app with an update source was checked and
+    every such check stayed 'unknown' — no source could be reached.
+
+    Reachability is decided per source by the sweep itself; there is no
+    third-party connectivity preflight. An installation with no sources
+    is not offline: it simply has nothing to check."""
+    attempted = [outcome for _el, manager, outcome in outcomes
+                 if manager is not None]
+    return bool(attempted) and all(outcome == 'unknown'
+                                   for outcome in attempted)
+
+
 def _merge_updates_state(state: dict, outcomes: list,
                           installed_keys: set) -> dict:
     """The record after a check walk.
@@ -170,7 +183,8 @@ def cmd_list_updates(args: list) -> int:
     _reject_unknown_options(args, {'--json'})
     json_output = '--json' in args
 
-    if not net.check_internet():
+    outcomes, installed_keys = _check_updates()
+    if _sweep_offline(outcomes):
         if json_output:
             _print_json({
                 'schema_version': constants.JSON_SCHEMA_VERSION,
@@ -181,17 +195,18 @@ def cmd_list_updates(args: list) -> int:
             print('Internet connection not available', file=sys.stderr)
         return EXIT_ERROR
 
-    outcomes, installed_keys = _check_updates()
     updates = [(el, manager) for el, manager, outcome in outcomes
                if outcome == 'update']
 
     # The record is the backend's memory of the last verdict: both check
     # verbs write it, so a later listing reports the pending release
     # without asking the network again. A failed write is logged, never
-    # fatal.
-    state = settings.load_updates_state()
-    remembered = _merge_updates_state(state, outcomes, installed_keys)
-    _save_updates_state(remembered)
+    # fatal. The whole load/merge/save runs under the cross-process lock so
+    # a concurrent sweep or update cannot lose an entry.
+    with settings.updates_state_transaction():
+        state = settings.load_updates_state()
+        remembered = _merge_updates_state(state, outcomes, installed_keys)
+        _save_updates_state(remembered)
 
     if json_output:
         scan = procs._cached_probe()
@@ -221,10 +236,11 @@ def cmd_fetch_updates(args: list) -> int:
     update_check_interval_minutes."""
     _reject_unknown_options(args, {'--json'})
     json_output = '--json' in args
-    offline = not net.check_internet()
 
-    if offline:
-        # no hard failure: the service just skips this round
+    outcomes, installed_keys = _check_updates()
+    if _sweep_offline(outcomes):
+        # no hard failure: the service just skips this round and leaves
+        # the durable record untouched
         if json_output:
             _print_json({
                 'schema_version': constants.JSON_SCHEMA_VERSION,
@@ -236,22 +252,25 @@ def cmd_fetch_updates(args: list) -> int:
             print('Internet connection not available', file=sys.stderr)
         return EXIT_OK
 
-    outcomes, installed_keys = _check_updates()
     updates = [(el, manager) for el, manager, outcome in outcomes
                if outcome == 'update']
-
-    state = settings.load_updates_state()
-    new_updates = [(el, manager) for el, manager in updates
-                   if _update_signature(manager)
-                   != _update_state_signature(state.get(_updates_state_key(el)))]
 
     # The record is written BEFORE the announcement: a failed write means
     # this sweep learned nothing durable, so nothing is announced, and the
     # next sweep cannot announce the same release again. A state-file
     # failure must not fail the sweep (CONTRACT.md: --fetch-updates
-    # always exits 0).
-    remembered = _merge_updates_state(state, outcomes, installed_keys)
-    written = _save_updates_state(remembered)
+    # always exits 0). The lock spans load + "new update" comparison +
+    # merge + save, so concurrent sweeps cannot both announce or overwrite
+    # each other's entries.
+    with settings.updates_state_transaction():
+        state = settings.load_updates_state()
+        new_updates = [(el, manager) for el, manager in updates
+                       if _update_signature(manager)
+                       != _update_state_signature(
+                           state.get(_updates_state_key(el)))]
+
+        remembered = _merge_updates_state(state, outcomes, installed_keys)
+        written = _save_updates_state(remembered)
 
     notified = False
     if new_updates:
@@ -262,8 +281,7 @@ def cmd_fetch_updates(args: list) -> int:
             body = (f'{len(new_updates)} update(s) available — click the '
                     'AppImage icon in the bar.')
             try:
-                from .. import cli  # the tests' patch seam lives on the facade
-                result = cli.run_command(
+                result = run_command(
                     ['notify-send', '-a', constants.APP_NAME,
                      '--expire-time=5000', 'AppImage updates available',
                      body],
@@ -273,10 +291,11 @@ def cmd_fetch_updates(args: list) -> int:
                 logging.warning('notify-send failed: %s', e)
 
     if json_output:
+        scan = procs._cached_probe()
         _print_json({
             'schema_version': constants.JSON_SCHEMA_VERSION,
             'updates': [_make_app_json(
-                el, manager=manager,
+                el, manager=manager, probe=scan,
                 pending=remembered.get(_updates_state_key(el)))
                 for el, manager in updates],
             'notified': notified,

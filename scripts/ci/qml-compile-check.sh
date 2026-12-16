@@ -12,28 +12,43 @@
 # is a bar button that does nothing when pressed. The panel was dead from
 # v0.6.3 to v0.6.8 for exactly this reason.
 #
-# Quickshell is not part of the CI runner image, so this script SKIPS (exit
-# 0) when quickshell is unavailable — it is a local/developer check, run on
-# the machine that has the plugin installed.
+# Quickshell is not part of the stock CI runner image. The maintainer's
+# machine has it installed; CI/release run this script inside a pinned Arch
+# container (scripts/ci/qml-compile-container.sh) with the offscreen Qt
+# platform and QML_COMPILE_REQUIRE=1. Locally without quickshell the script
+# SKIPS (exit 0); in CI (CI=true or QML_COMPILE_REQUIRE=1) a SKIP is a hard
+# failure so the compile gate can never silently disappear.
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd -- "$REPO_ROOT"
 
-ENTRY_POINTS=(Panel.qml PanelJobs.qml PanelIntegrate.qml PanelUpdates.qml PanelSourceEditor.qml PanelPython.qml BarWidget.qml ThemeIcon.qml SafeTextField.qml Service.qml PythonDependencyCard.qml ForceQuitCard.qml UpdateAllCard.qml SettingsCard.qml PreviewCard.qml IntegratePicker.qml CardHeader.qml AppRow.qml)
+ENTRY_POINTS=(Panel.qml PanelJobs.qml PanelIntegrate.qml PanelUpdates.qml PanelSourceEditor.qml PanelPython.qml PanelSettings.qml BarWidget.qml ThemeIcon.qml SafeTextField.qml Service.qml PythonDependencyCard.qml ForceQuitCard.qml UpdateAllCard.qml SettingsCard.qml PreviewCard.qml IntegratePicker.qml CardHeader.qml AppRow.qml)
+
+skip() {
+  local reason="$1"
+  shift
+  if [ "${QML_COMPILE_REQUIRE:-0}" = "1" ] || [ "${CI:-}" = "true" ]; then
+    echo "::error::[qml-compile-check] SKIP refused in CI: $reason"
+    if [ "$#" -gt 0 ]; then printf '%s\n' "$@"; fi
+    echo "FAIL: qml-compile-check — the runtime QML compile gate is required and could not run"
+    exit 1
+  fi
+  echo "SKIP: $reason"
+  if [ "$#" -gt 0 ]; then printf '%s\n' "$@"; fi
+  exit 0
+}
 
 if ! command -v quickshell >/dev/null 2>&1; then
-  echo "SKIP: quickshell is not installed — QML compile check not run"
-  echo "      (install quickshell, or rely on scripts/ci/qml-property-gate.sh)"
-  exit 0
+  skip "quickshell is not installed — QML compile check not run" \
+       "      (install quickshell, or rely on scripts/ci/qml-property-gate.sh)"
 fi
 
 OMARCHY_SHELL_DIR="${OMARCHY_PATH:-/usr/share/omarchy}/shell"
 if [ ! -f "$OMARCHY_SHELL_DIR/Commons/qmldir" ] \
     || [ ! -f "$OMARCHY_SHELL_DIR/Ui/qmldir" ]; then
-  echo "SKIP: omarchy shell modules not found in $OMARCHY_SHELL_DIR"
-  echo "      (QML compile check not run)"
-  exit 0
+  skip "omarchy shell modules not found in $OMARCHY_SHELL_DIR" \
+       "      (QML compile check not run)"
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appimage-qml-check.XXXXXX")"
@@ -106,9 +121,8 @@ OUTPUT="$(timeout 120 quickshell -p "$WORK_DIR" 2>&1 || true)"
 CLEAN="$(printf '%s\n' "$OUTPUT" | sed -e 's/\x1b\[[0-9;]*m//g')"
 
 if ! printf '%s\n' "$CLEAN" | grep -q 'COMPILE-'; then
-  echo "SKIP: quickshell produced no compile result (no display session?)"
-  printf '%s\n' "$CLEAN" | tail -5
-  exit 0
+  printf '%s\n' "$CLEAN" | tail -5 >&2
+  skip "quickshell produced no compile result (no display session?)"
 fi
 
 STATUS=0

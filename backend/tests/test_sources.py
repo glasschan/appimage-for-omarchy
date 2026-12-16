@@ -10,7 +10,9 @@ from unittest import mock
 
 from helpers import FakeXDGTestCase, FixtureHTTPServer
 
-from omarchy_appimage import cli, net, provider, updaters
+from omarchy_appimage import net, provider, updaters
+from omarchy_appimage.commands.envelope import VERIFICATIONS, appimage_provider
+from omarchy_appimage.commands.integrate import _verification_preview
 from omarchy_appimage.updaters import (POLICY_REDUCED, POLICY_STRICT,
                                        StaticFileUpdater, UpdateError)
 
@@ -71,7 +73,7 @@ class PolicyTests(FakeXDGTestCase):
         manager = _static(server.url('/f.appimage'))
         manager.download_size = len(MAGIC)
         path = manager.fetch(self.sandbox, POLICY_REDUCED,
-                             is_appimage=cli.appimage_provider.can_install_file)
+                             is_appimage=appimage_provider.can_install_file)
         self.assertTrue(path.endswith('download.appimage'))
         with open(path, 'rb') as handle:
             self.assertEqual(handle.read(), MAGIC)
@@ -134,31 +136,31 @@ class DescribeTests(unittest.TestCase):
                 mock.patch.object(net, 'head_headers', boom):
             described = manager.describe()
         self.assertEqual(described['manager'], 'StaticFileUpdater')
-        self.assertEqual(described['verification'], 'size')
+        self.assertEqual(described['verification'], 'none')
         self.assertIsNone(described['installable'])
         self.assertFalse(described['embedded'])
 
 
 class PreviewVerificationTests(unittest.TestCase):
     def test_the_preview_names_the_method_and_policy(self):
-        github = cli._verification_preview('github')
+        github = _verification_preview('github')
         self.assertEqual(github['method'], 'sha256')
         # GitHub is fetched under the strict policy even for a pasted URL:
         # the preview must name the policy the fetch really uses.
         self.assertEqual(github['policy'], POLICY_STRICT)
 
-        zsync = cli._verification_preview('zsync')
+        zsync = _verification_preview('zsync')
         self.assertEqual(zsync['method'], 'zsync-sha1')
 
-        plain = cli._verification_preview('static')
+        plain = _verification_preview('static')
         self.assertEqual(plain['method'], 'none')
         self.assertTrue(plain['reduced_assurance'])
 
     def test_the_vocabulary_is_the_listing_one(self):
         for kind in ('github', 'zsync', 'static', 'local'):
             with self.subTest(kind=kind):
-                self.assertIn(cli._verification_preview(kind)['method'],
-                              cli.VERIFICATIONS)
+                self.assertIn(_verification_preview(kind)['method'],
+                              VERIFICATIONS)
 
 
 class UpdatePolicyTests(FakeXDGTestCase):
@@ -180,10 +182,10 @@ class UpdatePolicyTests(FakeXDGTestCase):
                 recorded['policy'] = policy
                 raise UpdateError('stop here')
 
-        el = cli.appimage_provider.create_list_element_from_file(
+        el = appimage_provider.create_list_element_from_file(
             self._installed_app())
         with self.assertRaises(Exception):
-            cli.appimage_provider.update_from_url(
+            appimage_provider.update_from_url(
                 RecordingManager(), el)
         self.assertEqual(recorded['policy'], POLICY_STRICT)
 

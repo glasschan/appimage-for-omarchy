@@ -26,7 +26,10 @@ from helpers import FakeXDGTestCase
 from cli_support import InProcessCliMixin
 from test_icon import build_png, chunk_types
 
-from omarchy_appimage import cli, extractor, icon, janitor, jobs
+from omarchy_appimage import extractor, icon, janitor, jobs
+from omarchy_appimage.commands import jobs as jobs_commands
+from omarchy_appimage.commands.listing import cmd_list_installed
+from omarchy_appimage.commands.update import cmd_update
 
 WINDOW = janitor.JOB_ACK_WINDOW_SECONDS
 GRACE = janitor.UPDATE_TEMP_GRACE_SECONDS
@@ -315,7 +318,7 @@ class JanitorHookTests(_DocSeedMixin, InProcessCliMixin, FakeXDGTestCase):
         # the temp-dir half is patched out: hook tests stay hermetic
         with mock.patch.object(janitor, 'sweep_update_temp_dirs',
                                return_value=0) as temp_sweep:
-            out, err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+            out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['installed'], [])
         temp_sweep.assert_called_once()
@@ -329,7 +332,7 @@ class JanitorHookTests(_DocSeedMixin, InProcessCliMixin, FakeXDGTestCase):
         self._write_doc_file('activeapp', active)
         with mock.patch.object(janitor, 'sweep_update_temp_dirs',
                                return_value=0):
-            out, err, code = self.run_cmd(cli.cmd_list_installed, ['--json'])
+            out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.exists(
             os.path.join(self.plugin_jobs_dir, 'freshapp.json')))
@@ -340,10 +343,10 @@ class JanitorHookTests(_DocSeedMixin, InProcessCliMixin, FakeXDGTestCase):
         doc_path, log_path = self._seed_stale_terminal('staleapp')
         with mock.patch.object(janitor, 'sweep_update_temp_dirs',
                                return_value=0), \
-                mock.patch.object(cli, '_spawn_update_job',
+                mock.patch.object(jobs_commands, '_spawn_update_job',
                                   return_value=(4242, '/j.json', '/j.log')):
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['fakeapp', '--yes', '--json', '--async'])
+                cmd_update, ['fakeapp', '--yes', '--json', '--async'])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['result'], 'job-started')
         self.assertFalse(os.path.exists(doc_path))
@@ -356,7 +359,7 @@ class JanitorHookTests(_DocSeedMixin, InProcessCliMixin, FakeXDGTestCase):
         with mock.patch.object(janitor, 'sweep_update_temp_dirs',
                                return_value=0):
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['fakeapp', '--yes', '--json', '--async'])
+                cmd_update, ['fakeapp', '--yes', '--json', '--async'])
         self.assertEqual(code, 1)
         self.assertIn('already active', json.loads(out)['error'])
         self.assertEqual(jobs.read_job('fakeapp.desktop'), active)
@@ -502,7 +505,7 @@ class SweepThrottleTests(_DocSeedMixin, InProcessCliMixin, FakeXDGTestCase):
         with mock.patch.object(janitor, 'sweep') as sweep:
             for _ in range(3):
                 out, err, code = self.run_cmd(
-                    cli.cmd_list_installed, ['--json'])
+                    cmd_list_installed, ['--json'])
                 self.assertEqual(code, 0, err)
         self.assertEqual(sweep.call_count, 1)
 
@@ -512,10 +515,10 @@ class SweepThrottleTests(_DocSeedMixin, InProcessCliMixin, FakeXDGTestCase):
         self.install_fake_app()
         janitor.sweep_throttled()
         with mock.patch.object(janitor, 'sweep') as sweep, \
-                mock.patch.object(cli, '_spawn_update_job',
+                mock.patch.object(jobs_commands, '_spawn_update_job',
                                   return_value=(4242, '/j.json', '/j.log')):
             out, err, code = self.run_cmd(
-                cli.cmd_update, ['fakeapp', '--yes', '--json', '--async'])
+                cmd_update, ['fakeapp', '--yes', '--json', '--async'])
         self.assertEqual(code, 0, err)
         sweep.assert_called_once_with()
 

@@ -52,35 +52,95 @@ TextField {
 
   // Fired after every key-driven text change, with the new value.
   signal edited(string value)
+  // Esc while the field owns the keyboard; the owner routes it (dismiss
+  // preview/picker, close panel).
+  signal canceled()
+
+  // Digits-only input (the cadence settings fields). Filtering happens
+  // inside the readOnly editor so no native editable input is ever created.
+  property bool digitsOnly: false
 
   // Paste guard rails: hard byte cap, one paste in flight at a time.
   property int pasteMaxChars: 4096
   readonly property bool pasteInFlight: pasteProc.running
 
+  // Tab moves through the panel's focusable controls instead of being
+  // swallowed by the readOnly TextInput.
+  activeFocusOnTab: true
+
   Keys.priority: Keys.BeforeItem
   Keys.onPressed: function(event) {
     if (!root.enabled) return
     var mods = event.modifiers
+    if (event.key === Qt.Key_Escape) {
+      root.canceled()
+      event.accepted = true
+      return
+    }
     if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
       root.accepted()
       event.accepted = true
       return
     }
     if (event.key === Qt.Key_Paste
-        || ((mods & Qt.ControlModifier) && event.key === Qt.Key_V)
+        || ((mods & Qt.ControlModifier) && (mods & Qt.AltModifier) === 0
+            && event.key === Qt.Key_V)
         || ((mods & Qt.ShiftModifier) && event.key === Qt.Key_Insert)) {
       _pasteFromClipboard()
       event.accepted = true
       return
     }
     // Focus navigation must never leak into the field as a tab character.
-    if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) return
+    if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+      var forward = event.key === Qt.Key_Tab
+        && (mods & Qt.ShiftModifier) === 0
+      var next = root.nextItemInFocusChain(forward)
+      if (next && next !== root) {
+        next.forceActiveFocus()
+        event.accepted = true
+      }
+      return
+    }
+    // AltGr/GroupSwitch delivers printable characters through Ctrl+Alt on
+    // X11/Wayland. Let those characters through while keeping real
+    // shortcuts (Ctrl/Meta/Alt without a printable AltGr character) native.
+    var ctrl = (mods & Qt.ControlModifier) !== 0
+    var alt = (mods & Qt.AltModifier) !== 0
+    var meta = (mods & Qt.MetaModifier) !== 0
+    var groupSwitch = (mods & Qt.GroupSwitchModifier) !== 0
+    var printable = event.text.length === 1 && event.text.charCodeAt(0) >= 0x20
+    // Qt.GroupSwitchModifier is the layout-reported AltGr. On X11/Wayland it
+    // can also arrive as Ctrl+Alt; only treat that as AltGr for printable
+    // characters that are not plain ASCII alphanumerics, so real Ctrl+Alt
+    // shortcuts keep being suppressed.
+    var altGrPrintable = (groupSwitch && printable)
+      || (ctrl && alt && !meta && printable
+          && (event.text.charCodeAt(0) > 0x7f
+              || !/[A-Za-z0-9]/.test(event.text)))
+    if (altGrPrintable) {
+      if (root.digitsOnly && !/[0-9]/.test(event.text)) {
+        event.accepted = true
+        return
+      }
+      _replaceSelection(event.text)
+      event.accepted = true
+      return
+    }
     // Other modifier combos keep the native readOnly behavior (arrows,
-    // Home/End, Ctrl+A select-all, Ctrl+C copy).
-    if (mods & (Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)) return
+    // Home/End, Ctrl+A select-all, Ctrl+C copy); real shortcuts are never
+    // turned into text.
+    if (ctrl || meta || alt) return
     if (event.key === Qt.Key_Backspace) { _backspace(); event.accepted = true; return }
     if (event.key === Qt.Key_Delete) { _deleteForward(); event.accepted = true; return }
-    if (event.text.length === 1) { _replaceSelection(event.text); event.accepted = true; return }
+    if (event.text.length === 1) {
+      if (root.digitsOnly && !/[0-9]/.test(event.text)) {
+        event.accepted = true
+        return
+      }
+      _replaceSelection(event.text)
+      event.accepted = true
+      return
+    }
   }
 
   onValueChanged: {
@@ -93,6 +153,14 @@ TextField {
   }
   Component.onCompleted: {
     text = value
+    cursorPosition = text.length
+  }
+
+  // Re-assert the display from `value` even when the clamped value did not
+  // change (e.g. the user typed "03" and commit clamped it to 3).
+  function resetToValue(display) {
+    var next = display === undefined ? value : String(display)
+    text = next
     cursorPosition = text.length
   }
 
@@ -127,6 +195,10 @@ TextField {
   }
 
   function _applyEdit(nt, nc) {
+    if (maximumLength > 0 && nt.length > maximumLength) {
+      nt = nt.substring(0, maximumLength)
+      nc = Math.min(nc, maximumLength)
+    }
     text = nt
     cursorPosition = Math.max(0, Math.min(nc, nt.length))
     deselect()
@@ -169,7 +241,12 @@ TextField {
       var out = pasteStdout.text
       if (out === "" || out.length > root.pasteMaxChars) return
       // Single-line field: embedded newlines become spaces.
-      root._replaceSelection(out.replace(/[\r\n]+/g, " "))
+      out = out.replace(/[\r\n]+/g, " ")
+      if (root.digitsOnly) {
+        out = out.replace(/[^0-9]/g, "")
+        if (out === "") return
+      }
+      root._replaceSelection(out)
     }
   }
 }

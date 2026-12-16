@@ -1,4 +1,4 @@
-# listing.py — the --list-installed and --remove verbs.
+# listing.py — the --list-installed, --repair-entries and --remove verbs.
 #
 # The listing is the panel's 10 s poll: one janitor sweep (throttled), ONE
 # process probe for the whole table, the pending-verdict record read once.
@@ -9,15 +9,16 @@
 
 import logging
 import os
+import sys
 
 from .. import constants, janitor, jobs, procs, settings, icon
 from ..updaters import UpdateManagerChecker
 from .jobs import _job_desktop_id
-from .envelope import (EXIT_OK, EXIT_USAGE, OperationError, UsageError, _ask,
-                       _make_app_json, _print_json, _print_table,
-                       _reject_unknown_options, _remove_flag_value,
-                       _resolve_target, _runtime_block, _updates_state_key,
-                       appimage_provider)
+from .envelope import (EXIT_ERROR, EXIT_OK, EXIT_USAGE, OperationError,
+                       UsageError, _ask, _make_app_json, _print_json,
+                       _print_table, _reject_unknown_options,
+                       _remove_flag_value, _resolve_target, _runtime_block,
+                       _updates_state_key, appimage_provider)
 
 
 def cmd_list_installed(args: list) -> int:
@@ -47,7 +48,6 @@ def cmd_list_installed(args: list) -> int:
         # ONCE after the loop, and only when the loop actually changed it,
         # so a clean 10 s poll costs no registry write.
         reg = icon.load_sanitized_registry()
-        icons_dir = os.path.join(settings.appimages_folder(), '.icons')
         dirty = []
         table = []
         for a in apps:
@@ -55,10 +55,18 @@ def cmd_list_installed(args: list) -> int:
             # embedded .upd_info ELF section) and fills the manager /
             # embedded_source fields; available_version / download_size
             # stay null until an actual check runs.
-            table.append(_make_app_json(
+            icon_base = _listing_icon_base(a)
+            verdicts = _listing_icon_verdicts(a, reg, dirty, base=icon_base)
+            app_json = _make_app_json(
                 a, manager=UpdateManagerChecker.check_url_for_app(a),
                 probe=scan, pending=state.get(_updates_state_key(a)),
-                icon_safe=_listing_icon_verdicts(a, reg, icons_dir, dirty)))
+                icon_safe=verdicts)
+            # Additive: only advertise the exact base whose candidates were
+            # verified above. The shell loads this base, never a separately
+            # derived directory the gate did not prove.
+            app_json['icon_base'] = (
+                icon_base if (icon_base and verdicts) else None)
+            table.append(app_json)
         if dirty:
             icon.save_sanitized_registry(reg)
         _print_json({
@@ -83,6 +91,35 @@ def cmd_list_installed(args: list) -> int:
                      a.file_path])
 
     _print_table(rows)
+    return EXIT_OK
+
+
+def cmd_repair_entries(args: list) -> int:
+    """Explicit repair pass for clobbered desktop entries and entry points
+    left behind by a moved plugin directory. Only plugin-owned (apps.ini)
+    records are touched; read-only --list-installed stays side-effect free.
+    Repairs run under the plugin-wide install lock inside the provider."""
+    _reject_unknown_options(args, {'--json'})
+    json_output = '--json' in args
+
+    report = appimage_provider.repair_entries_report()
+    repaired = sorted(report.get('repaired') or [])
+
+    if json_output:
+        _print_json({
+            'schema_version': constants.JSON_SCHEMA_VERSION,
+            'result': 'ok',
+            'repaired': repaired,
+        })
+        return EXIT_OK
+
+    if not repaired:
+        print('No desktop entries needed repair')
+        return EXIT_OK
+    print(f'Repaired {len(repaired)} desktop entr'
+          f'{"y" if len(repaired) == 1 else "ies"}:')
+    for desktop_path in repaired:
+        print(f'  {desktop_path}')
     return EXIT_OK
 
 
@@ -137,7 +174,48 @@ def cmd_remove(args: list) -> int:
         if ans.lower() != 'y':
             return EXIT_OK
 
-    appimage_provider.uninstall(el, force_delete=force)
+    removal = appimage_provider.uninstall(el, force_delete=force)
+    if not isinstance(removal, dict):
+        removal = {}
+    removed = removal.get('removed') or []
+    errors = removal.get('errors') or []
+    surviving = removal.get('surviving') or []
+
+    if errors or surviving:
+        surviving_paths = [p for p in surviving if p]
+        for entry in errors:
+            path = entry.get('path') if isinstance(entry, dict) else None
+            if path and path not in surviving_paths:
+                surviving_paths.append(path)
+        detail = '; '.join(
+            f"{entry.get('path', '')}: {entry.get('error', '')}"
+            if isinstance(entry, dict) else str(entry)
+            for entry in errors)
+        if removed:
+            result_value = 'partial'
+            paths_text = ', '.join(surviving_paths) or ', '.join(
+                str(e.get('path', '')) for e in errors if isinstance(e, dict))
+            message = ('Removal was incomplete; surviving path(s): '
+                       f'{paths_text}')
+        else:
+            result_value = 'error'
+            message = (f'Could not remove {el.file_path}: {detail}'
+                       if detail else
+                       f'Could not remove {el.file_path}')
+        if json_output:
+            document = {
+                'schema_version': constants.JSON_SCHEMA_VERSION,
+                'result': result_value,
+                'message': message,
+                'error': detail or message,
+                'surviving_paths': surviving_paths,
+                'removed_paths': list(removed),
+                'app': _make_app_json(el),
+            }
+            _print_json(document)
+        else:
+            print(message, file=sys.stderr)
+        return EXIT_ERROR
 
     message = f'{el.file_path} was removed successfully'
     if json_output:
@@ -153,28 +231,60 @@ def cmd_remove(args: list) -> int:
 
 
 # The icon display gate: the panel probes candidates in png-then-svg
-# order (lib/Model.js iconBaseFor derives `.icons/<basename-without-
-# extension>`), but a candidate that fails to DECODE makes the Image fall
-# through to the next one, so verifying only the first existing candidate
-# let an unproved .svg reach the shell's decoder. Each existing candidate
-# therefore carries its OWN verdict; a candidate without `true` is never
-# offered.
+# order next to the AppImage (`dirname(path)/.icons/<basename-without-
+# extension>`), and AppRow loads the listing's verified `icon_base`. A
+# candidate that fails to DECODE makes the Image fall through to the next
+# one, so verifying only the first existing candidate let an unproved
+# .svg reach the shell's decoder. Each existing candidate therefore
+# carries its OWN verdict; a candidate without `true` is never offered.
 _ICON_EXTENSIONS = ('.png', '.svg')
 
 
-def _listing_icon_verdicts(el, reg: dict, icons_dir: str,
-                           dirty: list) -> dict:
+def _listing_icon_base(el) -> str:
+    """The exact extension-less icon base next to this AppImage
+    (`dirname(path)/.icons/<stem>`), or '' when the directory is not a
+    safe, verified candidate directory.
+
+    QML loads `<icon_base>.<ext>`, so deriving this from the app's own
+    path (not the managed folder) keeps the gate and the shell on the same
+    directory for external-folder apps too. A symlinked `.icons` directory
+    is refused the same way the sweep refuses it, and the candidate stem
+    must be one flat component."""
+    path = getattr(el, 'file_path', '') or ''
+    if not isinstance(path, str) or not path or '\x00' in path:
+        return ''
+    if not os.path.isabs(path):
+        return ''
+    name = os.path.basename(path)
+    # Same stem rule as lib/Model.js basenameNoExt: drop a last-dot
+    # extension only when the dot is not the leading character.
+    dot = name.rfind('.')
+    stem = name[:dot] if dot > 0 else name
+    if not stem or stem in ('.', '..') or os.path.basename(stem) != stem:
+        return ''
+    icons_dir = os.path.join(os.path.dirname(path), '.icons')
+    if os.path.islink(icons_dir) or not os.path.isdir(icons_dir):
+        return ''
+    base = os.path.join(icons_dir, stem)
+    if os.path.dirname(base) != icons_dir:
+        return ''
+    return base
+
+
+def _listing_icon_verdicts(el, reg: dict, dirty: list, base: str = None) -> dict:
     """Per-candidate verdicts: `{"png": bool, "svg": bool}`, one key per
-    EXISTING candidate. Every registry mutation appends to `dirty`, which
-    the listing persists once after the loop. No icon file at all means
-    {}. Never raises."""
-    stem = os.path.join(
-        icons_dir,
-        os.path.splitext(os.path.basename(el.file_path or ''))[0])
+    EXISTING candidate under the app's own `.icons` directory. Every
+    registry mutation appends to `dirty`, which the listing persists once
+    after the loop. No icon file at all (or no safe directory) means {}.
+    Never raises."""
+    if base is None:
+        base = _listing_icon_base(el)
+    if not base:
+        return {}
     verdicts = {}
     for ext in _ICON_EXTENSIONS:
-        candidate = stem + ext
-        if os.path.exists(candidate):
+        candidate = base + ext
+        if os.path.lexists(candidate):
             verdicts[ext[1:]] = janitor.verify_retained_icon(
                 candidate, reg, dirty)
     return verdicts

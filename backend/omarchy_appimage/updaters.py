@@ -363,13 +363,24 @@ class UpdateManager():
         matching the local architecture (upstream heuristic)."""
         if len(possible) == 1:
             return possible[0]
-        if self.system_arch == 'x86_64':
-            for asset in possible:
-                if self.is_x86.search(asset['name']) \
-                        or not self.is_arm.search(asset['name']):
-                    logging.info('possible target: %s', asset['name'])
-                    return asset
-        return None
+        arch = str(self.system_arch or '').lower()
+        if arch == 'x86_64':
+            preferred, foreign = self.is_x86, self.is_arm
+        elif arch.startswith(('aarch64', 'arm')):
+            preferred, foreign = self.is_arm, self.is_x86
+        else:
+            return None
+        fallback = None
+        for asset in possible:
+            name = asset.get('name', '')
+            if preferred.search(name):
+                logging.info('possible target: %s', name)
+                return asset
+            if fallback is None and not foreign.search(name):
+                fallback = asset
+        if fallback is not None:
+            logging.info('possible target: %s', fallback.get('name', ''))
+        return fallback
 
     def _local_size(self) -> int:
         return os.path.getsize(self.el.file_path)
@@ -394,15 +405,16 @@ class StaticFileUpdater(UpdateManager):
             raise UpdateError('Enter a valid HTTPS url')
 
     def verification_method(self) -> str:
-        # A plain static URL has no digest. A control file without a
-        # SHA-1 line is a fact about this source, not a guess: report
-        # size-only so installable goes false.
+        # A plain static URL has no digest at all: report 'none' so the
+        # UI can explain it is check-only rather than verified. A control
+        # file without a SHA-1 line is a fact about this source, not a
+        # guess: report size-only so installable goes false.
         if getattr(self, '_zsync_sha1', None) is False:
             return 'size'
         if self.get_embedded_url() or \
                 (self.get_config().get('url') or '').endswith('.zsync'):
             return 'zsync-sha1'
-        return 'size'
+        return 'none'
 
     def fetch_unverified(self, dest_dir: str, progress_cb=None,
                          is_appimage=None) -> str:

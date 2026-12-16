@@ -37,9 +37,20 @@ def remove_special_chars(filename: str, replacement: str = '') -> str:
     return re.sub(pattern, replacement, filename)
 
 
+# A leading env assignment: NAME=value with a bare variable name. Only
+# tokens before the executable may match; after it every token is an
+# argument verbatim.
+_ENV_ASSIGNMENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+
+
 def extract_terminal_arguments(command: str) -> dict:
     """Extract env variables, executable and arguments from a command
-    string (GearLever, utils.py). Handles quoted paths and flags."""
+    string (GearLever, utils.py). Handles quoted paths and flags.
+
+    Only a leading ``env`` token and leading NAME=value assignments are
+    environment variables; the first remaining token is the executable and
+    everything after it is an argument verbatim (including ``foo=bar`` and
+    a literal ``env``)."""
     tokens = shlex.split(command)
 
     result = {
@@ -48,16 +59,14 @@ def extract_terminal_arguments(command: str) -> dict:
         'arguments': []
     }
 
-    for token in tokens:
-        if token == 'env':
-            continue
-        elif '=' in token and not token.startswith('/') and not token.startswith('-'):
-            result['env_vars'].append(token)
-        elif not result['executable'] and not token.startswith('-'):
-            result['executable'] = token
-        else:
-            result['arguments'].append(token)
-
+    index = 1 if tokens and tokens[0] == 'env' else 0
+    while index < len(tokens) and _ENV_ASSIGNMENT_RE.match(tokens[index]):
+        result['env_vars'].append(tokens[index])
+        index += 1
+    if index < len(tokens):
+        result['executable'] = tokens[index]
+        index += 1
+    result['arguments'] = tokens[index:]
     return result
 
 
@@ -135,9 +144,10 @@ def run_command(command: list, cwd: str = None, check: bool = True,
     return result
 
 
-def atomic_write(path: str, data: bytes):
+def atomic_write(path: str, data: bytes, mode: int = 0o644):
     """Write `data` to `path` atomically (temp file + os.replace), so a
-    crash can never leave a truncated .desktop file behind."""
+    crash can never leave a truncated .desktop file behind. `mode` sets
+    the final permissions (desktop files default to world-readable 0644)."""
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
 
@@ -147,8 +157,8 @@ def atomic_write(path: str, data: bytes):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        # mkstemp creates 0600; desktop files must stay world-readable
-        os.chmod(tmp_path, 0o644)
+        # mkstemp creates 0600; callers choose the final permissions
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except BaseException:
         try:
@@ -255,26 +265,6 @@ def is_fuse_mounted(file_path: str, mounts_path: str = None,
     from . import procs
 
     return bool(procs.mount_points_for(file_path, mounts_path, probe=probe))
-
-
-def gnu_naturalsize(value: int, precision: int = 1) -> str:
-    """Format a byte count like GNU `ls -lh` (GearLever, utils.py)."""
-    if value < 0:
-        return f"-{gnu_naturalsize(abs(value), precision)}"
-
-    suffixes = ('B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB')
-    base = 1024.0
-
-    if value < base:
-        return f"{value}B"
-
-    import math
-    i = int(math.floor(math.log(value, base)))
-    if i >= len(suffixes):
-        i = len(suffixes) - 1
-
-    v = value / math.pow(base, i)
-    return f"{v:.{precision}f} {suffixes[i]}"
 
 
 # ------------------------------------------------------------ fuse2 probe

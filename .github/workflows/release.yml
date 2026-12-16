@@ -1,57 +1,118 @@
 # Release flow for "AppImage for Omarchy".
 #
-# tag v<version> → verify manifest parity → test → package → publish.
-# Pushing a v* tag re-runs the CI quality gates, packages the runtime
-# file set into a zip, and publishes it as a GitHub Release with
-# auto-generated changelog notes.
-# workflow_dispatch runs the same flow as a dry run: the zip is uploaded
-# as a workflow artifact and nothing is published.
+# tag v<version> → verify manifest parity → run the same gates as CI →
+# package reproducibly → publish zip + SHA256 + notes.
+#
+# workflow_dispatch is a dry run: it requires an existing tag input
+# v<version>, checks out that tag, validates manifest parity, runs every
+# gate, and uploads the zip + checksum as a workflow artifact; nothing is
+# published. Default workflow permissions are read-only; only the publish
+# job gets contents: write.
+#
+# Support floor: Python 3.11 (stdlib only). CI tests 3.11–3.14; releases
+# test and build on 3.14.
 name: Release
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag v<version> to verify/dry-run (must match manifest.json)'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Test, package & publish
+  qml-compile:
+    name: QML compile check (Quickshell, headless)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          # Full history so the changelog can diff tag-to-tag.
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Compile every QML entry point in pinned Arch container
+        run: bash scripts/ci/qml-compile-container.sh
+
+  build:
+    name: Test, verify & package
+    runs-on: ubuntu-latest
+    needs: qml-compile
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tag's full history so the changelog can diff tag-to-tag.
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           fetch-depth: 0
 
-      - name: Resolve plugin version
+      - name: Resolve plugin version and tag
         id: version
-        run: echo "version=$(jq -r .version manifest.json)" >> "$GITHUB_OUTPUT"
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r .version manifest.json)" >> "$GITHUB_OUTPUT"
 
       - name: Version guard (manifest must match the tag)
-        if: github.event_name == 'push'
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+            echo "::error::release tag '$RELEASE_TAG' is not a valid v<version> tag"
+            exit 1
+          fi
+          # Make the tag ref available for both tag pushes and workflow_dispatch.
+          git fetch --tags --force origin
+          tag_commit="$(git rev-parse -q --verify "refs/tags/$RELEASE_TAG^{commit}" 2>/dev/null || true)"
+          if [[ -z "$tag_commit" ]]; then
+            echo "::error::tag $RELEASE_TAG does not exist — workflow_dispatch requires an existing v<version> tag"
+            exit 1
+          fi
+          head_commit="$(git rev-parse HEAD)"
+          if [[ "$head_commit" != "$tag_commit" ]]; then
+            echo "::error::checked-out commit $head_commit is not tag $RELEASE_TAG ($tag_commit)"
+            exit 1
+          fi
           manifest_version="$(jq -r .version manifest.json)"
-          tag_version="${GITHUB_REF_NAME#v}"
+          tag_version="${RELEASE_TAG#v}"
           echo "manifest version: $manifest_version"
           echo "tag version:      $tag_version"
           if [[ "$manifest_version" != "$tag_version" ]]; then
-            echo "::error::manifest.json version ($manifest_version) does not match tag $GITHUB_REF_NAME"
+            echo "::error::manifest.json version ($manifest_version) does not match tag $RELEASE_TAG"
             exit 1
           fi
 
       - uses: actions/setup-python@v5
         with:
+          # Release runs on the newest supported Python (minimum supported 3.11).
           python-version: '3.14'
-
-      - name: Unit tests (ResourceWarnings as errors)
-        run: python3 -W error::ResourceWarning -m unittest discover -s backend/tests -v
 
       - uses: actions/setup-node@v4
         with:
           node-version: 'lts/*'
+
+      # Shared with CI: manifest, repo hygiene, GPL headers and the runtime
+      # raw-size budget (< 1MB) all come from the same script.
+      - name: Manifest, hygiene, GPL & runtime size budget
+        run: python3 scripts/ci/manifest-check.py
+
+      - name: Install ruff (dev-only linter, not a runtime dependency)
+        run: python3 -m pip install --disable-pip-version-check ruff
+
+      - name: Python compile, JS syntax and ruff lint
+        run: bash scripts/ci/syntax-check.sh
+
+      - name: Unit tests (ResourceWarnings as errors)
+        run: python3 -W error::ResourceWarning -m unittest discover -s backend/tests -v
 
       - name: lib/*.js parse harness
         run: node tests-js/parse-harness.mjs
@@ -64,25 +125,27 @@ jobs:
       - name: Security gates (backend invariants)
         run: bash scripts/ci/security-gates.sh
 
-      # Same shared gate as the CI `qml-gates` job: a QML assignment to a
-      # property a local component does not declare is a compile error that
-      # silently kills the panel, so a release must never ship past it.
+      # Same shared gate as the CI `qml-gates` job: a QML assignment or
+      # id.member reference to a property a local component does not declare
+      # is a compile error that silently kills the panel, so a release must
+      # never ship past it.
       - name: Local QML component property gate
         run: bash scripts/ci/qml-property-gate.sh
 
-      - name: Package the runtime file set
+      - name: Package the runtime file set (reproducible)
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
 
           plugin_id="$(jq -r .id manifest.json)"
-          rm -rf staging dist
-          mkdir -p "staging/$plugin_id" dist
+          rm -rf staging release-assets
+          mkdir -p "staging/$plugin_id" release-assets
 
           # The runtime copy set: manifest, root QML, lib/, icons/,
           # backend/main.py, backend/omarchy_appimage/ (source only),
-          # README, LICENSE. No tests, PRD, docs, or preview.png.
+          # README, LICENSE. No tests, PRD, docs, REVIEW.md, scripts, or
+          # dev-only pyproject.toml/.editorconfig.
           cp -a -- manifest.json README.md LICENSE ./*.qml "staging/$plugin_id/"
           mkdir -p "staging/$plugin_id/lib" \
                    "staging/$plugin_id/icons" \
@@ -92,18 +155,44 @@ jobs:
           cp -a -- backend/main.py "staging/$plugin_id/backend/"
           cp -a -- backend/omarchy_appimage/*.py "staging/$plugin_id/backend/omarchy_appimage/"
 
-          # Defense in depth: strip bytecode
-          # (unittest above may have produced fresh __pycache__ dirs.)
+          # Defense in depth: strip bytecode and assert dev-only files are
+          # not in the shipped runtime set.
           find "staging/$plugin_id" -type d -name '__pycache__' -prune -exec rm -rf -- {} +
           find "staging/$plugin_id" -type f -name '*.pyc' -delete
+          for dev in pyproject.toml .editorconfig REVIEW.md; do
+            if find "staging/$plugin_id" -name "$dev" -print -quit | grep -q .; then
+              echo "::error::dev-only file shipped in runtime package: $dev"
+              exit 1
+            fi
+          done
 
-          zip_name="dist/$plugin_id-$VERSION.zip"
-          (cd staging && zip -r -q "../$zip_name" "$plugin_id")
+          # Reproducible archive: fixed mtimes from SOURCE_DATE_EPOCH,
+          # deterministic modes, sorted entry list, and zip -X (strip extra
+          # UID/GID/timestamp fields).
+          SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+          export SOURCE_DATE_EPOCH TZ=UTC LC_ALL=C
+          find "staging/$plugin_id" -type d -exec chmod 0755 {} +
+          find "staging/$plugin_id" -type f -exec chmod 0644 {} +
+          find "staging/$plugin_id" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+
+          zip_name="io.github.glasschan.appimage-$VERSION.zip"
+          (
+            cd staging
+            {
+              printf '%s/\n' "$plugin_id"
+              find "$plugin_id" -mindepth 1 -printf "$plugin_id/%P\n"
+            } | LC_ALL=C sort | zip -X -q "../release-assets/$zip_name" -@
+          )
+
+          (cd release-assets && sha256sum "$zip_name" > "$zip_name.sha256")
+          (cd release-assets && sha256sum -c "$zip_name.sha256")
 
           echo "--- zip contents ---"
-          unzip -l "$zip_name"
+          unzip -l "release-assets/$zip_name"
+          echo "--- sha256 ---"
+          cat "release-assets/$zip_name.sha256"
 
-          size="$(stat -c%s "$zip_name")"
+          size="$(stat -c%s "release-assets/$zip_name")"
           budget=$((1024 * 1024))
           echo "zip size: $size bytes ($((size / 1024)) KiB), budget: $budget bytes"
           if (( size >= budget )); then
@@ -112,13 +201,13 @@ jobs:
           fi
 
       - name: Generate changelog notes
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
 
-          # On a tag push the current tag is checked out; walk one tag back.
-          # On workflow_dispatch (a branch), fall back to the newest tag.
-          if git rev-parse -q --verify "refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            prev="$(git describe --abbrev=0 --tags "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          if git rev-parse -q --verify "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            prev="$(git describe --abbrev=0 --tags "${RELEASE_TAG}^" 2>/dev/null || true)"
           else
             prev="$(git describe --abbrev=0 --tags 2>/dev/null || true)"
           fi
@@ -135,25 +224,50 @@ jobs:
               echo
               git log --oneline
             fi
-          } > changelog.md
+          } > release-assets/changelog.md
 
           echo "--- changelog ---"
-          cat changelog.md
+          cat release-assets/changelog.md
 
-      - name: Publish GitHub Release (tag push)
-        if: github.event_name == 'push'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" "dist/io.github.glasschan.appimage-$VERSION.zip" \
-            --title "AppImage for Omarchy $VERSION" \
-            --notes-file changelog.md
-
-      - name: Upload zip as workflow artifact (dry run)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload release assets (dry-run artifact / publish handoff)
         uses: actions/upload-artifact@v4
         with:
           name: io.github.glasschan.appimage-${{ steps.version.outputs.version }}
-          path: dist/*.zip
+          path: release-assets/
           if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: io.github.glasschan.appimage-${{ needs.build.outputs.version }}
+          path: release-assets
+
+      - name: Publish GitHub Release (tag push)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          asset_zip="$(find release-assets -type f -name "io.github.glasschan.appimage-${VERSION}.zip" -print -quit)"
+          asset_sha="$(find release-assets -type f -name "io.github.glasschan.appimage-${VERSION}.zip.sha256" -print -quit)"
+          notes="$(find release-assets -type f -name changelog.md -print -quit)"
+          if [[ -z "$asset_zip" || -z "$asset_sha" || -z "$notes" ]]; then
+            echo "::error::release artifact is missing zip, checksum or changelog"
+            find release-assets -maxdepth 3 -print
+            exit 1
+          fi
+          (cd "$(dirname "$asset_zip")" && sha256sum -c "$(basename "$asset_sha")")
+
+          gh release create "$RELEASE_TAG" \
+            "$asset_zip" "$asset_sha" \
+            --title "AppImage for Omarchy $VERSION" \
+            --notes-file "$notes"

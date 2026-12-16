@@ -15,28 +15,88 @@ from ..ini_config import Config
 
 
 def _is_url(value: str) -> bool:
-    return value.startswith(('http://', 'https://'))
+    return value.lower().startswith(('http://', 'https://'))
 
 
-def _release_download_url_data(url: str):
-    """Parse any host's release download URL into
-    {'host','owner','repo','tag','filename'}, or None if it isn't one.
+def _has_c0_control(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value)
 
-    Shape: <scheme>://<host>/<owner>/<repo>/releases/download/<tag>/<file>"""
+
+def _clean_version_tag(value) -> str:
+    """A release tag stripped of surrounding whitespace, or '' when it is
+    empty or carries a C0/DEL control character (a tag from a URL or a
+    release API must never inject a newline or desktop-entry key)."""
+    text = str(value or '').strip()
+    if not text or _has_c0_control(text):
+        return ''
+    return text
+
+
+def _valid_release_filename(value: str) -> bool:
+    return (bool(value) and value not in ('.', '..')
+            and not _has_c0_control(value))
+
+
+def _normalized_host(parts) -> str:
+    """`parts`' host lower-cased with no trailing dot.
+
+    Rejects userinfo, malformed ports and any non-default port; an explicit
+    default port (443 for https, 80 for http) is accepted. Raises
+    ValueError with a human-readable reason."""
+    if parts.username is not None or parts.password is not None:
+        raise ValueError('userinfo in URLs is not allowed')
+    try:
+        port = parts.port
+    except ValueError as e:
+        raise ValueError(f'invalid URL port: {e}') from e
+    default_port = 443 if parts.scheme == 'https' else 80
+    if port is not None and port != default_port:
+        raise ValueError(f'non-default URL port {port} is not allowed')
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError('URL has no host')
+    host = hostname.lower().rstrip('.')
+    if not host:
+        raise ValueError('URL has no host')
+    return host
+
+
+def _parse_http_url(url: str):
     try:
         parts = urlsplit(url)
     except ValueError:
         return None
     if parts.scheme not in ('http', 'https'):
         return None
+    try:
+        host = _normalized_host(parts)
+    except ValueError:
+        return None
+    return parts, host
+
+
+def _release_download_url_data(url: str):
+    """Parse any host's release download URL into
+    {'host','owner','repo','tag','filename'}, or None if it isn't one.
+
+    Shape: <scheme>://<host>/<owner>/<repo>/releases/download/<tag>/<file>.
+    The filename is percent-decoded for matching against release API asset
+    names while the raw URL stays untouched for the download. `host` is
+    normalized (lower-case, no trailing dot, default port removed)."""
+    parsed = _parse_http_url(url)
+    if parsed is None:
+        return None
+    parts, host = parsed
     paths = parts.path.split('/')
     if len(paths) < 7 or paths[3] != 'releases' or paths[4] != 'download':
         return None
-    owner, repo, tag, filename = (paths[1], paths[2],
-                                  unquote(paths[5]), paths[6])
-    if not owner or not repo or not tag or not filename:
+    owner, repo = paths[1], paths[2]
+    tag = _clean_version_tag(unquote(paths[5]))
+    filename = unquote(paths[6])
+    if not owner or not repo or not tag \
+            or not _valid_release_filename(filename):
         return None
-    return {'host': parts.netloc, 'owner': owner, 'repo': repo,
+    return {'host': host, 'owner': owner, 'repo': repo,
             'tag': tag, 'filename': filename}
 
 
@@ -63,15 +123,11 @@ def _classify_integrate_url(url: str):
     5. other host /releases/download/  -> ('forgejo', ...)
     6. anything else                   -> ('static',  {'url': url})
 
-    Cases 3-5 look the release up through the host's API; a failed lookup
-    falls back to case 6."""
-    github = _github_release_url_data(url)
-    if github:
-        # the tag parsed from the URL is a real version, and it travels
-        # with the classification: apply_release_version uses it when the
-        # download carries no X-AppImage-Version of its own
-        return 'github', dict(github, version=github['tag'])
-
+    Hosts are normalized (case, trailing dot, explicit default port) before
+    classification. Userinfo, non-default ports and a malformed release
+    tag/filename raise ValueError (the commands turn that into an
+    OperationError): a known provider URL is never downgraded to a
+    reduced-assurance static download."""
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -79,23 +135,40 @@ def _classify_integrate_url(url: str):
     if parts.scheme not in ('http', 'https'):
         return 'static', {'url': url}
 
+    host = _normalized_host(parts)
+    paths = parts.path.split('/')
+    is_release_download = (len(paths) >= 7 and paths[3] == 'releases'
+                           and paths[4] == 'download')
+
+    github = _github_release_url_data(url)
+    if github:
+        # the tag parsed from the URL is a real version, and it travels
+        # with the classification: apply_release_version uses it when the
+        # download carries no X-AppImage-Version of its own
+        return 'github', dict(github, version=github['tag'])
+    if host == 'github.com' and is_release_download:
+        raise ValueError('invalid release tag or filename in URL')
+
     if parts.path.endswith('.zsync'):
         return 'zsync', {'url': url}
 
-    paths = parts.path.split('/')
     owner = paths[1] if len(paths) > 1 else ''
     repo = paths[2] if len(paths) > 2 else ''
     filename = unquote(paths[-1])
+    if filename and not _valid_release_filename(filename):
+        raise ValueError('invalid release filename in URL')
 
-    if parts.netloc == 'gitlab.com' and owner and repo:
+    if host == 'gitlab.com' and owner and repo:
         return 'gitlab', {'repo_url': f'https://gitlab.com/{owner}/{repo}',
                           'repo': f'{owner}/{repo}', 'filename': filename}
 
-    if parts.netloc == 'codeberg.org' and owner and repo:
+    if host == 'codeberg.org' and owner and repo:
         return 'codeberg', {'repo': f'{owner}/{repo}', 'filename': filename}
 
-    forgejo = _release_download_url_data(url)
-    if forgejo:
+    if is_release_download:
+        forgejo = _release_download_url_data(url)
+        if not forgejo:
+            raise ValueError('invalid release tag or filename in URL')
         return 'forgejo', {
             'repo_url': f'https://{forgejo["host"]}/{forgejo["owner"]}/'
                         f'{forgejo["repo"]}',
@@ -109,7 +182,7 @@ def _glob_for_version(filename: str, version: str) -> str:
     """`filename` with the release `version` (tag minus a leading 'v')
     substituted by `*`, so a future release still matches. When the
     version isn't part of the name the exact filename is kept."""
-    version = version or ''
+    version = _clean_version_tag(version)
     if version[:1] in ('v', 'V'):
         version = version[1:]
     if version:
@@ -125,54 +198,59 @@ def _update_source_chosen(el) -> bool:
 def _auto_set_github_source(el, src: dict):
     """Prepopulate the per-app GithubUpdater config from the install URL,
     unless the user already chose a source."""
-    if _update_source_chosen(el):
-        return
+    with Config.transaction():
+        if _update_source_chosen(el):
+            return
 
-    Config.set_app_update_config(el, 'GithubUpdater', {
-        'repo': f'{src["owner"]}/{src["repo"]}',
-        'repo_filename': _glob_for_version(src['filename'], src['tag']),
-        'allow_prereleases': 'false',
-    })
+        Config.set_app_update_config(el, 'GithubUpdater', {
+            'repo': f'{src["owner"]}/{src["repo"]}',
+            'repo_filename': _glob_for_version(src['filename'], src['tag']),
+            'allow_prereleases': 'false',
+        })
     logging.info('auto-configured GithubUpdater source for %s', el.name)
 
 
 def _auto_set_static_source(el, url: str):
     """Auto-populate a StaticFileUpdater source (a plain URL or .zsync)."""
-    if _update_source_chosen(el):
-        return
-    Config.set_app_update_config(el, 'StaticFileUpdater', {'url': url})
+    with Config.transaction():
+        if _update_source_chosen(el):
+            return
+        Config.set_app_update_config(el, 'StaticFileUpdater', {'url': url})
     logging.info('auto-configured StaticFileUpdater source for %s', el.name)
 
 
 def _auto_set_gitlab_source(el, repo_url: str, pattern: str):
-    if _update_source_chosen(el):
-        return
-    Config.set_app_update_config(el, 'GitlabUpdater', {
-        'repo_url': repo_url,
-        'repo_filename': pattern,
-    })
+    with Config.transaction():
+        if _update_source_chosen(el):
+            return
+        Config.set_app_update_config(el, 'GitlabUpdater', {
+            'repo_url': repo_url,
+            'repo_filename': pattern,
+        })
     logging.info('auto-configured GitlabUpdater source for %s', el.name)
 
 
 def _auto_set_codeberg_source(el, repo: str, pattern: str):
-    if _update_source_chosen(el):
-        return
-    Config.set_app_update_config(el, 'CodebergUpdater', {
-        'repo': repo,
-        'repo_filename': pattern,
-        'allow_prereleases': 'false',
-    })
+    with Config.transaction():
+        if _update_source_chosen(el):
+            return
+        Config.set_app_update_config(el, 'CodebergUpdater', {
+            'repo': repo,
+            'repo_filename': pattern,
+            'allow_prereleases': 'false',
+        })
     logging.info('auto-configured CodebergUpdater source for %s', el.name)
 
 
 def _auto_set_forgejo_source(el, repo_url: str, pattern: str):
-    if _update_source_chosen(el):
-        return
-    Config.set_app_update_config(el, 'ForgejoUpdater', {
-        'repo_url': repo_url,
-        'repo_filename': pattern,
-        'allow_prereleases': 'false',
-    })
+    with Config.transaction():
+        if _update_source_chosen(el):
+            return
+        Config.set_app_update_config(el, 'ForgejoUpdater', {
+            'repo_url': repo_url,
+            'repo_filename': pattern,
+            'allow_prereleases': 'false',
+        })
     logging.info('auto-configured ForgejoUpdater source for %s', el.name)
 
 
@@ -226,7 +304,10 @@ def _lookup_release_asset(kind: str, info: dict):
     if not release:
         return None
 
-    tag = release.get('tag_name')
+    tag = _clean_version_tag(release.get('tag_name'))
+    if not tag:
+        logging.error('%s release has no valid tag name', kind)
+        return None
     pattern = _glob_for_version(info['filename'], tag)
     asset = next((a for a in assets
                   if fnmatch.fnmatch(a.get('name', ''), pattern)), None)

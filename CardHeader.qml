@@ -38,6 +38,54 @@ Item {
   signal pinToggled()
   signal settingsClicked()
 
+  // Keyboard focus API for Panel.qml's focus chain (new, additive):
+  //   focusable: true means this header participates in traversal.
+  //   focusAction(index) focuses 0=integrate, 1=refresh, 2=check updates,
+  //   3=update all, 4=pin, 5=settings; returns false for out-of-range or
+  //   disabled controls.
+  //   focusFirstAction() focuses the first enabled action.
+  property bool focusable: true
+
+  function focusAction(index) {
+    var actions = [integrateButton, refreshButton, checkUpdatesButton,
+                   updateAllButton, pinButton, settingsButton]
+    if (index < 0 || index >= actions.length) return false
+    var target = actions[index]
+    if (!target || !target.visible || !target.enabled) return false
+    target.forceActiveFocus()
+    return true
+  }
+
+  function focusFirstAction() {
+    for (var i = 0; i < 6; i++) {
+      if (focusAction(i)) return true
+    }
+    return false
+  }
+
+  // L13: Button keeps _reservedBorderLeft/Right private (the largest border
+  // any state can paint, so hover/focus never relayouts neighbours). Recompute
+  // that public layout formula with Border's public helpers instead of reading
+  // the shell's underscore members.
+  function reservedBorderSide(button, side) {
+    var focusSpec = Border.controlSpec("focus", button.foreground, button.accent)
+    var hoverSpec = Border.controlSpec("hover-cursor", button.foreground, button.accent)
+    var selectedSpec = Border.controlSpec("selected", button.foreground, button.accent)
+    var normalSpec = Border.controlSpec("normal", button.foreground, button.accent)
+    var measure = side === "left" ? Border.left : Border.right
+    return Math.max(
+      button.focusable ? measure(focusSpec) : 0,
+      measure(hoverSpec),
+      measure(selectedSpec),
+      button.bordered ? measure(normalSpec) : 0)
+  }
+
+  function buttonWidth(button, contentWidth) {
+    return contentWidth + button.horizontalPadding * 2
+      + reservedBorderSide(button, "left")
+      + reservedBorderSide(button, "right")
+  }
+
   width: parent.width
   implicitHeight: headerRow.implicitHeight
 
@@ -54,6 +102,7 @@ Item {
 
       Text {
         text: cardHeader.strings.panelTitle
+        textFormat: Text.PlainText
         color: cardHeader.foreground
         font.family: cardHeader.fontFamily
         font.pixelSize: Style.font.heading
@@ -62,6 +111,7 @@ Item {
 
       Text {
         text: cardHeader.subtitleText
+        textFormat: Text.PlainText
         color: cardHeader.dim
         font.family: cardHeader.fontFamily
         font.pixelSize: Style.font.caption
@@ -73,6 +123,7 @@ Item {
     Button {
       id: integrateButton
       text: ""
+      focusable: true
       anchors.verticalCenter: parent.verticalCenter
       foreground: cardHeader.foreground
       accent: Color.accent
@@ -80,10 +131,10 @@ Item {
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
       tooltipText: cardHeader.pickerOpen ? cardHeader.strings.pickerCancel : cardHeader.strings.integrate
-      implicitWidth: integrateRow.implicitWidth
-        + integrateButton.horizontalPadding * 2
-        + integrateButton._reservedBorderLeft
-        + integrateButton._reservedBorderRight
+      implicitWidth: cardHeader.buttonWidth(integrateButton, integrateRow.implicitWidth)
+      Accessible.role: Accessible.Button
+      Accessible.name: tooltipText
+      Accessible.focusable: true
 
       Row {
         id: integrateRow
@@ -106,6 +157,7 @@ Item {
       id: refreshButton
       text: ""
       enabled: !cardHeader.busyList
+      focusable: true
       anchors.verticalCenter: parent.verticalCenter
       foreground: cardHeader.foreground
       accent: Color.accent
@@ -113,10 +165,10 @@ Item {
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
       tooltipText: cardHeader.strings.refresh
-      implicitWidth: refreshRow.implicitWidth
-        + refreshButton.horizontalPadding * 2
-        + refreshButton._reservedBorderLeft
-        + refreshButton._reservedBorderRight
+      implicitWidth: cardHeader.buttonWidth(refreshButton, refreshRow.implicitWidth)
+      Accessible.role: Accessible.Button
+      Accessible.name: tooltipText
+      Accessible.focusable: true
 
       Row {
         id: refreshRow
@@ -141,6 +193,7 @@ Item {
       id: checkUpdatesButton
       text: ""
       enabled: !cardHeader.busyUpdates
+      focusable: true
       anchors.verticalCenter: parent.verticalCenter
       foreground: cardHeader.foreground
       accent: Color.accent
@@ -148,10 +201,10 @@ Item {
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
       tooltipText: cardHeader.strings.checkUpdates
-      implicitWidth: checkUpdatesRow.implicitWidth
-        + checkUpdatesButton.horizontalPadding * 2
-        + checkUpdatesButton._reservedBorderLeft
-        + checkUpdatesButton._reservedBorderRight
+      implicitWidth: cardHeader.buttonWidth(checkUpdatesButton, checkUpdatesRow.implicitWidth)
+      Accessible.role: Accessible.Button
+      Accessible.name: tooltipText
+      Accessible.focusable: true
 
       Row {
         id: checkUpdatesRow
@@ -177,6 +230,7 @@ Item {
       id: updateAllButton
       text: ""
       enabled: cardHeader.pendingIds.length > 0
+      focusable: true
       anchors.verticalCenter: parent.verticalCenter
       foreground: cardHeader.foreground
       accent: Color.accent
@@ -184,10 +238,10 @@ Item {
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
       tooltipText: cardHeader.strings.updateAllTooltip
-      implicitWidth: updateAllRow.implicitWidth
-        + updateAllButton.horizontalPadding * 2
-        + updateAllButton._reservedBorderLeft
-        + updateAllButton._reservedBorderRight
+      implicitWidth: cardHeader.buttonWidth(updateAllButton, updateAllRow.implicitWidth)
+      Accessible.role: Accessible.Button
+      Accessible.name: tooltipText
+      Accessible.focusable: true
 
       Row {
         id: updateAllRow
@@ -213,6 +267,7 @@ Item {
     Button {
       id: pinButton
       text: ""
+      focusable: true
       anchors.verticalCenter: parent.verticalCenter
       foreground: cardHeader.foreground
       accent: Color.accent
@@ -220,10 +275,10 @@ Item {
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
       tooltipText: cardHeader.pinned ? cardHeader.strings.pinTooltipUnpin : cardHeader.strings.pinTooltip
-      implicitWidth: pinRow.implicitWidth
-        + pinButton.horizontalPadding * 2
-        + pinButton._reservedBorderLeft
-        + pinButton._reservedBorderRight
+      implicitWidth: cardHeader.buttonWidth(pinButton, pinRow.implicitWidth)
+      Accessible.role: Accessible.Button
+      Accessible.name: tooltipText
+      Accessible.focusable: true
 
       Row {
         id: pinRow
@@ -246,6 +301,7 @@ Item {
     Button {
       id: settingsButton
       text: ""
+      focusable: true
       anchors.verticalCenter: parent.verticalCenter
       foreground: cardHeader.foreground
       accent: Color.accent
@@ -253,10 +309,10 @@ Item {
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
       tooltipText: cardHeader.strings.settingsTitle
-      implicitWidth: settingsRow.implicitWidth
-        + settingsButton.horizontalPadding * 2
-        + settingsButton._reservedBorderLeft
-        + settingsButton._reservedBorderRight
+      implicitWidth: cardHeader.buttonWidth(settingsButton, settingsRow.implicitWidth)
+      Accessible.role: Accessible.Button
+      Accessible.name: tooltipText
+      Accessible.focusable: true
 
       Row {
         id: settingsRow

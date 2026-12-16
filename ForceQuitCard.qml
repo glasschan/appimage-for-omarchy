@@ -31,6 +31,24 @@ BorderSurface {
   signal confirmed()
   signal dismissed()
 
+  // Keyboard focus API for Panel.qml's focus chain (new, additive):
+  //   focusable: true means this card participates in traversal.
+  //   focusAction(index) focuses 0=Confirm, 1=Cancel; returns false when
+  //   that button is disabled.
+  //   focusDefaultAction() focuses Confirm when enabled, else Cancel.
+  property bool focusable: true
+
+  function focusAction(index) {
+    var target = index === 0 ? confirmButton : index === 1 ? cancelButton : null
+    if (!target || !target.enabled) return false
+    target.forceActiveFocus()
+    return true
+  }
+
+  function focusDefaultAction() {
+    return focusAction(0) || focusAction(1)
+  }
+
   width: parent.width
   visible: forceQuitId !== ""
   implicitHeight: visible ? forceQuitCol.implicitHeight + Style.spacing.sm * 2 : 0
@@ -46,6 +64,7 @@ BorderSurface {
 
     Text {
       text: forceQuitCard.strings.forceQuitTitle
+      textFormat: Text.PlainText
       color: forceQuitCard.foreground
       font.family: forceQuitCard.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -55,6 +74,8 @@ BorderSurface {
     Text {
       text: Model.forceQuitBody(forceQuitCard.forceQuitName,
         forceQuitCard.forceQuitPids)
+      // The app name comes from a desktop entry: never rich-detect it.
+      textFormat: Text.PlainText
       color: forceQuitCard.foreground
       font.family: forceQuitCard.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -66,31 +87,42 @@ BorderSurface {
       spacing: Style.spacing.xs
 
       Button {
+        id: confirmButton
         text: forceQuitCard.strings.forceQuitConfirm
         // The confirm card can outlive its row's job-start reply, so never
         // stack a second job by hand.
         enabled: !forceQuitCard.jobActive
+        focusable: true
         foreground: forceQuitCard.foreground
         accent: forceQuitCard.urgent
         fontFamily: forceQuitCard.fontFamily
         fontSize: Style.font.bodySmall
         implicitHeight: forceQuitCard.controlHeight
+        Accessible.role: Accessible.Button
+        Accessible.name: forceQuitCard.strings.forceQuitConfirm
+        Accessible.focusable: true
         onClicked: forceQuitCard.confirmed()
       }
 
       Button {
+        id: cancelButton
         text: forceQuitCard.strings.pickerCancel
+        focusable: true
         foreground: forceQuitCard.foreground
         accent: Color.accent
         fontFamily: forceQuitCard.fontFamily
         fontSize: Style.font.bodySmall
         implicitHeight: forceQuitCard.controlHeight
+        Accessible.role: Accessible.Button
+        Accessible.name: forceQuitCard.strings.pickerCancel
+        Accessible.focusable: true
         onClicked: forceQuitCard.dismissed()
       }
     }
 
     Text {
       text: forceQuitCard.strings.forceQuitKeysHint
+      textFormat: Text.PlainText
       color: forceQuitCard.dim
       font.family: forceQuitCard.fontFamily
       font.pixelSize: Style.font.caption

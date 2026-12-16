@@ -4,13 +4,17 @@ The SVG files in this directory come from
 [tabler-icons](https://github.com/tabler/tabler-icons) (outline set) and are
 licensed under the MIT license below. Only the handful of icons this plugin
 uses is bundled, verbatim from upstream; the runtime tint (see
-`ThemeIcon.qml`) substitutes `currentColor` in memory and never rewrites
-the files.
+`ThemeIcon.qml` and `lib/ThemeIconCache.js`) substitutes `currentColor` in
+memory and never rewrites the files.
 
-Source: https://github.com/tabler/tabler-icons
-Path in the upstream repository: `icons/outline/<name>.svg`
-
-Bundled icons: `cube-unfolded`, `plus`, `refresh`, `player-play`, `trash`, `arrow-up`, `cloud-download`, `settings`, `pin`.
+- Source: https://github.com/tabler/tabler-icons
+- Path in the upstream repository: `icons/outline/<name>.svg`
+- Upstream version/commit: **not recorded** in this repository; the files
+  were bundled without pinning a release tag or commit, so no specific
+  version is claimed. Pin the release/commit here when updating them.
+- Bundled icons (9): `arrow-up`, `cloud-download`, `cube-unfolded`, `pin`,
+  `player-play`, `plus`, `refresh`, `settings`, `trash`.
+- Broader provenance notes: [../NOTICE](../NOTICE).
 
 ---
 

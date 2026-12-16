@@ -16,7 +16,7 @@ import os
 from .. import constants, extractor, jobs, procs, settings
 from ..provider import InternalError
 from ..updaters import UpdateManagerChecker
-from .jobs import _job_desktop_id
+from .jobs import _cmd_update_async, _job_desktop_id
 from .envelope import (EXIT_OK, EXIT_USAGE, OperationError, UsageError, _ask_close_running,
                        _make_app_json, _print_json, _reject_unknown_options,
                        _remove_flag_value, _resolve_target,
@@ -32,12 +32,13 @@ def _retire_update_verdict(el):
     availability check found nothing newer. Best-effort: a failed write
     only leaves a stale marker for the next check."""
     try:
-        state = settings.load_updates_state()
-        key = _updates_state_key(el)
-        if key not in state:
-            return
-        del state[key]
-        settings.save_updates_state(state)
+        with settings.updates_state_transaction():
+            state = settings.load_updates_state()
+            key = _updates_state_key(el)
+            if key not in state:
+                return
+            del state[key]
+            settings.save_updates_state(state)
     except Exception as e:
         logging.warning('could not retire the pending verdict: %s', e)
 
@@ -184,7 +185,7 @@ def run_update(target: str, keep_both: bool = False,
             target, keep_both=keep_both, force=force,
             progress_cb=progress_cb, on_stage=on_stage,
             kill_running=kill_running, confirm_close=confirm_close,
-            probe=probe, force_quit_sink=force_quit_sink)
+            probe=probe, force_quit_sink=force_quit_sink, el=el)
     finally:
         if claim_fd is not None:
             os.close(claim_fd)
@@ -194,7 +195,8 @@ def _run_update_body(target: str, keep_both: bool = False,
                      force: bool = False, progress_cb=None,
                      on_stage=None, kill_running: bool = False,
                      confirm_close=None, probe=None,
-                     force_quit_sink: dict = None) -> UpdateResult:
+                     force_quit_sink: dict = None,
+                     el=None) -> UpdateResult:
     """The shared update pipeline: resolve target, update-source check,
     availability check, running guard, download to temp, verify, atomic
     replace, scoped temp-dir cleanup, pending-notification drop.
@@ -227,9 +229,12 @@ def _run_update_body(target: str, keep_both: bool = False,
 
     `probe` is procs' seam for both quit calls. `force_quit_sink`
     receives the job's force-quit record as soon as it is known, so a
-    failure AFTER the app was closed can still publish it.
+    failure AFTER the app was closed can still publish it. `el` is the
+    already-resolved target handed down by run_update's sync path, so the
+    listing is not paid for twice; the async path resolves it here once.
     """
-    el = _resolve_target(target)
+    if el is None:
+        el = _resolve_target(target)
 
     manager = UpdateManagerChecker.check_url_for_app(el)
     if not manager:
@@ -328,10 +333,13 @@ def _run_update_body(target: str, keep_both: bool = False,
             if path not in temp_dirs_before:
                 extractor.remove_temp_dir(path)
 
-    # the update was applied: retire the app's pending verdict. Dropping
-    # the entry is what makes the pending state settle, and it keeps the
-    # next --fetch-updates from re-notifying for the installed release
-    _retire_update_verdict(el)
+    # The update was applied. A REPLACE install removed the old element,
+    # so dropping its entry settles the pending state and keeps the next
+    # --fetch-updates from re-notifying for the installed release. A
+    # keep-both install left the original installed, so its pending
+    # verdict still describes an installed app and must stay.
+    if not keep_both:
+        _retire_update_verdict(el)
 
     return UpdateResult(
         status='updated', el=new_el, manager=manager,
@@ -369,28 +377,21 @@ def cmd_update(args: list) -> int:
         raise UsageError('missing argument: --update <name-or-desktop-id>')
 
     if async_job:
-        # `_cmd_update_async` is resolved through the cli facade at CALL
-        # time: it is the tests' patch seam, and the facade re-export must
-        # stay the name the verb dispatches to.
-        from .. import cli
-        return cli._cmd_update_async(positional[0], keep_both=keep_both,
+        return _cmd_update_async(positional[0], keep_both=keep_both,
                                  force=force, kill_running=kill_running,
                                  json_output=json_output,
                                  assume_yes=assume_yes)
 
-    # `run_update` is resolved through the cli facade at CALL time: it is
-    # the tests' patch seam, and the facade re-export must stay the name
-    # the verb dispatches to.
-    from .. import cli
-    result = cli.run_update(positional[0], keep_both=keep_both, force=force,
-                            kill_running=kill_running,
-                            confirm_close=_running_app_prompt(json_output,
-                                                              assume_yes))
+    result = run_update(positional[0], keep_both=keep_both, force=force,
+                        kill_running=kill_running,
+                        confirm_close=_running_app_prompt(json_output,
+                                                          assume_yes))
 
     # the record owns the pending verdict: the document reports what it
     # says about this app, so it never contradicts the listing
     pending = settings.load_updates_state().get(
         _updates_state_key(result.el))
+    scan = procs._cached_probe()
 
     if result.status == 'skipped-running':
         if json_output:
@@ -399,7 +400,7 @@ def cmd_update(args: list) -> int:
                 'result': 'skipped-running',
                 'message': result.message,
                 'app': _make_app_json(result.el, manager=result.manager,
-                                     pending=pending),
+                                     probe=scan, pending=pending),
             })
         else:
             print(result.message)
@@ -411,7 +412,7 @@ def cmd_update(args: list) -> int:
                 'schema_version': constants.JSON_SCHEMA_VERSION,
                 'result': 'up-to-date',
                 'app': _make_app_json(result.el, manager=result.manager,
-                                     pending=pending),
+                                     probe=scan, pending=pending),
             })
         else:
             print(f'{result.el.file_path} is up to date')
@@ -429,7 +430,7 @@ def cmd_update(args: list) -> int:
             'result': 'updated',
             'message': result.message,
             'app': _make_app_json(result.el, manager=result.manager,
-                                     pending=pending),
+                                     probe=scan, pending=pending),
             'downloaded_bytes': result.downloaded_bytes,
         })
     else:

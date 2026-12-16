@@ -1,6 +1,11 @@
 #!/bin/bash
 # security-gates.sh — permanent CI gates for the security-review findings.
 #
+# Usage: security-gates.sh [repo-root]
+#   Scans <repo-root> (default: the repository containing this script).
+#   The optional root is how tests exercise every rule against small
+#   synthetic fixture trees without touching the real checkout.
+#
 # The marketplace reviewer found the same classes of issues twice; every
 # class below is now an automated invariant. Dependency-free by design
 # (PRD §2): pure bash + python3 stdlib — no ruff/bandit/external linters.
@@ -18,7 +23,13 @@
 # and therefore runs inside the normal `unittest discover` suite.
 set -euo pipefail
 
-REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+TARGET_ROOT="${1:-$SCRIPT_ROOT}"
+if [[ ! -d "$TARGET_ROOT" ]]; then
+  printf 'usage: %s [repo-root]\n' "$0" >&2
+  exit 2
+fi
+REPO_ROOT="$(cd -- "$TARGET_ROOT" && pwd)"
 cd -- "$REPO_ROOT"
 
 FAILED_GATES=""
@@ -35,6 +46,7 @@ fail() {
 # One scan per review finding; each violation prints a ::error:: line so the
 # GitHub run annotation points at the guilty rule.
 if python3 - <<'PY'
+import ast
 import re
 import sys
 from pathlib import Path
@@ -100,30 +112,46 @@ for i, line in enumerate(read_lines(extractor), 1):
         err('bounded-subprocess', extractor, i,
             'raw subprocess use in extractor.py — use utils.run_command')
 
-# Rule 5: every raw subprocess.run elsewhere carries timeout= (utils.py owns
-# the bounded runner and is exempt). squashfs.py's zstd probe is the case
-# this pins: an unbounded wait must never hang the backend. `from subprocess
-# import` and aliased imports are flagged too — a bare `run(...)` alias must not
-# escape the scan.
+# Rule 5: every raw subprocess.run elsewhere carries a timeout= keyword
+# (utils.py owns the bounded runner and is exempt). squashfs.py's zstd
+# probe is the case this pins: an unbounded wait must never hang the
+# backend. An AST walk (stdlib only) replaces the old 6-line text window:
+# `timeout=` is checked on the Call node itself, so formatting/line count
+# cannot hide a missing bound or falsely flag a long valid call. `from
+# subprocess import` and aliased imports are flagged too — a bare `run(...)`
+# alias must not escape the scan.
 for path in sorted(PKG.rglob('*.py')):
     if path.name == 'utils.py':
         continue
-    lines = read_lines(path)
-    for i, line in enumerate(lines):
-        if re.search(r'\bfrom\s+subprocess\s+import\b', line):
-            err('bounded-subprocess', path, i + 1,
+    source = path.read_text(encoding='utf-8')
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError as exc:
+        err('bounded-subprocess', path, exc.lineno or 0,
+            f'cannot parse for the bounded-subprocess scan: {exc.msg}')
+        continue
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == 'subprocess' and alias.asname:
+                    err('bounded-subprocess', path, node.lineno,
+                        'aliased subprocess import — call subprocess.run '
+                        '(with timeout=) or use utils.run_command')
+        elif isinstance(node, ast.ImportFrom) \
+                and node.module == 'subprocess':
+            err('bounded-subprocess', path, node.lineno,
                 'from subprocess import ... — call subprocess.run (with '
                 'timeout=) or use utils.run_command')
-        if re.search(r'\bimport\s+subprocess\s+as\b', line):
-            err('bounded-subprocess', path, i + 1,
-                'aliased subprocess import — call subprocess.run (with '
-                'timeout=) or use utils.run_command')
-        if not re.search(r'\bsubprocess\.run\s*\(', line):
-            continue
-        window = '\n'.join(lines[i:i + 7])  # call line + following 6
-        if not re.search(r'\btimeout\s*=', window):
-            err('bounded-subprocess', path, i + 1,
-                'subprocess.run without timeout= within 6 lines')
+        elif isinstance(node, ast.Call) \
+                and isinstance(node.func, ast.Attribute) \
+                and node.func.attr == 'run' \
+                and isinstance(node.func.value, ast.Name) \
+                and node.func.value.id == 'subprocess':
+            if not any(keyword.arg == 'timeout'
+                       for keyword in node.keywords):
+                err('bounded-subprocess', path, node.lineno,
+                    'subprocess.run without timeout= — an unbounded wait '
+                    'can hang the backend')
 
 # Rule 6: QML collector wiring (round-2 finding #3). Every StdioCollector
 # block must keep its onRead: producer-side bound — brace-aware scan, enough
@@ -287,7 +315,7 @@ for path in sorted(ROOT.glob('lib/*.js')) + QML:
 # fourth launch module cannot land outside the rule. launch.py defines the
 # seam (it imports nothing of it), so it is anchored explicitly; the three
 # known modules below are pinned in
-# backend/tests/test_security_coverage.py::GateScriptLaunchPathTests and a
+# backend/tests/test_security_coverage.py::GateScriptBehaviorTests and a
 # rename that slips them out of the derived set fails the gate loudly.
 LAUNCH_SEAM_RE = re.compile(
     r'^\s*import\s+(?:launch|exec_scale)\b'

@@ -4,6 +4,7 @@
 # Managed-folder and desktop-file defaults mirror GearLever's GSettings
 # schema (data/it.mijorus.gearlever.gschema.xml).
 
+import json
 import os
 
 APP_ID = 'io.github.glasschan.appimage'
@@ -28,7 +29,27 @@ DEFAULT_UPDATE_CHECK_DELAY = 5
 # the floor, the fastest sensible manual-refresh cadence.
 MIN_UPDATE_CHECK_INTERVAL = 15
 
-BACKEND_VERSION = '0.4.2'
+
+def _manifest_version() -> str:
+    """The plugin version from the repository's manifest.json — the single
+    source of truth (README/CONTRACT release bumps touch only that file).
+    A missing or unreadable manifest must never stop the backend from
+    importing, so the fallback is a neutral semver string."""
+    manifest = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))),
+        'manifest.json')
+    try:
+        with open(manifest, encoding='utf-8') as f:
+            version = json.load(f).get('version')
+        if isinstance(version, str) and version.strip():
+            return version.strip()
+    except (OSError, ValueError, AttributeError):
+        pass
+    return '0.0.0'
+
+
+BACKEND_VERSION = _manifest_version()
 
 JSON_SCHEMA_VERSION = 1
 
@@ -63,6 +84,13 @@ def xdg_config_home() -> str:
     if value:
         return os.path.abspath(os.path.expanduser(value))
     return os.path.join(home_dir(), '.config')
+
+
+def xdg_data_dirs() -> list:
+    """Respect $XDG_DATA_DIRS (default /usr/local/share:/usr/share),
+    returning the non-empty directory roots in search order."""
+    value = os.environ.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share'
+    return [root for root in value.split(':') if root]
 
 
 def xdg_state_home() -> str:

@@ -3,12 +3,9 @@
 #
 # Every verb lives in commands/ (one concern per module): envelope helpers,
 # integrate/preview, listing/removal, update checks, the update pipeline,
-# the async job runner and the settings verbs. This module stays the PUBLIC
-# import surface: every moved name is re-exported below, so
-# `omarchy_appimage.cli.<name>` keeps working for backend/main.py, the
-# tests and CONTRACT.md, including the monkeypatch seams the suite patches
-# here (cli.run_update, cli.run_command, cli._stdin_is_tty,
-# cli._spawn_update_job, cli._cmd_update_async).
+# the async job runner and the settings verbs. This module is only the
+# dispatch surface: USAGE, COMMANDS and main(). Production code calls its
+# collaborators from their defining modules; callers patch those modules.
 #
 # Derived from GearLever (c) mijorus, GPL-3.0.
 #
@@ -20,55 +17,11 @@ import os
 import sys
 
 from . import constants, net
+from .commands import (checks, exec_scale, integrate, listing, settings,
+                       update)
 from .commands.envelope import (EXIT_ERROR, EXIT_OK, EXIT_USAGE,
-                                MAX_PERSISTED_VERSION_CHARS, OperationError,
-                                UsageError, VERIFICATIONS, _ask,
-                                _ask_close_running, _capped_version,
-                                _installable_of, _json_dump, _make_app_json,
-                                _print_json, _print_table,
-                                _reject_unknown_options, _remove_flag_value,
-                                _resolve_target, _running_app_prompt,
-                                _running_pid_count, _runtime_block,
-                                _stdin_is_tty, _update_state_installable,
-                                _update_state_version, _updates_state_key,
-                                _verification_of, appimage_provider)
-from .utils import run_command  # facade re-export: the tests' patch seam
-from .commands.urls import (_as_url, _auto_set_codeberg_source,
-                            _auto_set_forgejo_source, _auto_set_github_source,
-                            _auto_set_gitlab_source, _auto_set_source,
-                            _auto_set_static_source,
-                            _classify_integrate_url, _glob_for_version,
-                            _github_release_url_data, _is_url,
-                            _lookup_release_asset, _release_api_url,
-                            _release_download_url_data, _update_source_chosen)
-from .commands.integrate import (_fetch_integrate_artifact,
-                                 _fetch_integrate_artifact_through_source,
-                                 _find_name_conflict, _get_file_from_args,
-                                 _preview_destination, _verification_preview,
-                                 cmd_integrate, cmd_preview_integrate)
-from .commands.listing import cmd_list_installed, cmd_remove
-from .commands.jobs import (_JOB_HANDSHAKE_TIMEOUT_SECONDS,
-                            _cmd_update_async, _finish_job_document,
-                            _job_desktop_id, _job_entrypoint,
-                            _refuse_second_job, _spawn_update_job)
-from .commands.update import (UpdateResult, _ManagerStageProxy,
-                              _close_running_app, _merge_force_quit,
-                              _retire_update_verdict, _run_update_body,
-                              run_update, cmd_update)
-from .commands.checks import (_check_updates, _merge_updates_state,
-                              _save_updates_state, _source_was_consulted,
-                              _update_signature, _update_state_entry,
-                              _update_state_signature, cmd_fetch_updates,
-                              cmd_list_updates)
-from .commands.exec_scale import cmd_exec_with_scale
-from .commands.settings import (FALSE_WORDS, TRUE_WORDS, _parse_bool_word,
-                                cmd_get_update_source, cmd_list_update_managers,
-                                cmd_pick_file, cmd_set_setting,
-                                cmd_set_update_source, cmd_settings)
-# shared singletons the tests reach through this facade
-from . import janitor
+                                OperationError, UsageError, _print_json)
 from .provider import InternalError
-from .updaters import UpdateManagerChecker  # facade re-export
 
 
 USAGE = f"""Usage: python3 main.py [OPTION...]
@@ -94,6 +47,9 @@ Commands:
                            downloading or executing anything — an
                            offline, advisory preview document
   --list-installed         List integrated apps
+  --repair-entries         Repair clobbered plugin-owned desktop entries
+                           and entry points that point at a moved plugin
+                           directory; read-only unless run explicitly
   --remove <target>        Trash an AppImage, its .desktop file and its
                            icon; <target> may be the AppImage path, the
                            desktop id (e.g. neovim.desktop) or the app name
@@ -165,21 +121,23 @@ XDG_DATA_HOME / XDG_CONFIG_HOME are honoured."""
 # -------------------------------------------------------------------- entry
 
 COMMANDS = {
-    'integrate': cmd_integrate,
-    'preview-integrate': cmd_preview_integrate,
-    'list-installed': cmd_list_installed,
-    'remove': cmd_remove,
-    'list-updates': cmd_list_updates,
-    'update': cmd_update,
-    'set-update-source': cmd_set_update_source,
-    'get-update-source': cmd_get_update_source,
-    'list-update-managers': cmd_list_update_managers,
-    'fetch-updates': cmd_fetch_updates,
-    'pick-file': cmd_pick_file,
-    'exec-with-scale': cmd_exec_with_scale,
-    'settings': cmd_settings,
-    'set-setting': cmd_set_setting,
+    'integrate': integrate.cmd_integrate,
+    'preview-integrate': integrate.cmd_preview_integrate,
+    'list-installed': listing.cmd_list_installed,
+    'repair-entries': listing.cmd_repair_entries,
+    'remove': listing.cmd_remove,
+    'list-updates': checks.cmd_list_updates,
+    'update': update.cmd_update,
+    'set-update-source': settings.cmd_set_update_source,
+    'get-update-source': settings.cmd_get_update_source,
+    'list-update-managers': settings.cmd_list_update_managers,
+    'fetch-updates': checks.cmd_fetch_updates,
+    'pick-file': settings.cmd_pick_file,
+    'exec-with-scale': exec_scale.cmd_exec_with_scale,
+    'settings': settings.cmd_settings,
+    'set-setting': settings.cmd_set_setting,
 }
+
 
 
 def _intercept_scope(args: list) -> list:

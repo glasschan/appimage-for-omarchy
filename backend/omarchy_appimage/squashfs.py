@@ -33,6 +33,8 @@ SQUASHFS_METADATA_SIZE = 8192
 # Kernel PATH_MAX; longer symlink targets cannot resolve anywhere, so they
 # are malformed by construction.
 SQUASHFS_MAX_SYMLINK_TARGET = 4096
+# Kernel MAXSYMLINKS: a path resolving through more hops than this is a loop.
+SQUASHFS_MAX_SYMLINK_HOPS = 40
 SQUASHFS_COMPRESSED_BIT_BLOCK = 1 << 24
 SQUASHFS_INVALID_FRAG = 0xFFFFFFFF
 
@@ -584,32 +586,46 @@ class SquashfsReader:
 
         return bytes(out[:inode.file_size])
 
-    def _resolve(self, path: str, follow_final_symlink: bool = True) -> _Inode:
-        parts = [p for p in path.split('/') if p]
-        inode = self._read_inode(self.root_inode_ref)
-        walked = []
+    def _resolve(self, path: str, follow_final_symlink: bool = True,
+                 _depth: int = 0, _active: set = None) -> _Inode:
+        if _active is None:
+            _active = set()
+        key = os.path.normpath('/' + path.lstrip('/'))
+        if key in _active:
+            raise SquashfsError(f'{path!r}: symlink loop')
+        if _depth > SQUASHFS_MAX_SYMLINK_HOPS:
+            raise SquashfsError(f'{path!r}: too many symlink hops')
+        _active.add(key)
+        try:
+            parts = [p for p in path.split('/') if p]
+            inode = self._read_inode(self.root_inode_ref)
+            walked = []
 
-        for i, part in enumerate(parts):
-            if inode.type not in (DIR, LDIR):
-                raise SquashfsError(f'{"/".join(walked) or "/"}: not a directory')
-            found = None
-            for name, child_ref, _t in self._read_dir(inode):
-                if name == part:
-                    found = child_ref
-                    break
-            if found is None:
-                raise FileNotFoundError(f'no such file: {path}')
-            walked.append(part)
-            inode = self._read_inode(found)
-            is_final = (i == len(parts) - 1)
-            if inode.target is not None and (follow_final_symlink
-                                             or not is_final):
-                target = inode.target
-                if not target.startswith('/'):
-                    target = '/' + '/'.join(walked[:-1] + [target])
-                # normalize and re-resolve (bounded by nlink sanity)
-                target = os.path.normpath(target)
-                inode = self._resolve(target)
-                walked[-1] = target
+            for i, part in enumerate(parts):
+                if inode.type not in (DIR, LDIR):
+                    raise SquashfsError(
+                        f'{"/".join(walked) or "/"}: not a directory')
+                found = None
+                for name, child_ref, _t in self._read_dir(inode):
+                    if name == part:
+                        found = child_ref
+                        break
+                if found is None:
+                    raise FileNotFoundError(f'no such file: {path}')
+                walked.append(part)
+                inode = self._read_inode(found)
+                is_final = (i == len(parts) - 1)
+                if inode.target is not None and (
+                        follow_final_symlink or not is_final):
+                    target = inode.target
+                    if not target.startswith('/'):
+                        target = '/' + '/'.join(walked[:-1] + [target])
+                    # normalize and re-resolve with loop/hop guards
+                    target = os.path.normpath(target)
+                    inode = self._resolve(
+                        target, _depth=_depth + 1, _active=_active)
+                    walked[-1] = target
 
-        return inode
+            return inode
+        finally:
+            _active.remove(key)

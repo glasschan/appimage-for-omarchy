@@ -36,6 +36,12 @@ Column {
   property string sourceEditManager: ""
   property var sourceEditValues: ({})
   property bool sourceBusy: false
+  // Source prefill lifecycle + static-source warning (owned by Panel.qml).
+  // Loading disables the fields/dropdown and Save; a failed prefill keeps Save
+  // blocked so blank defaults can never overwrite stored config.
+  property bool sourceLoading: false
+  property bool sourcePrefillFailed: false
+  property string sourceWarning: ""
   property var managerOptions: []
   property var strings
   property color foreground
@@ -51,6 +57,9 @@ Column {
   signal sourceEditRequested()
   signal sourceSaveRequested()
   signal sourceUnsetRequested()
+  // Escape pressed inside a source editor field; the panel routes it through
+  // routeEscape (dismiss cards/preview/picker, otherwise close the panel).
+  signal sourceCancelRequested()
   // A field value changed (key, string value — bools travel as
   // "true"/"false").
   signal sourceValueChanged(string key, string value)
@@ -63,8 +72,167 @@ Column {
   // accumulates a focus count across every editable field).
   signal fieldFocusChanged(int delta)
 
+  // Keyboard focus API for Panel.qml's focus chain (new, additive):
+  //   focusable: true means this row participates in traversal.
+  //   focusRow() focuses the row's launch surface (Enter/Space launches).
+  //   focusAction(index) focuses 0=launch, 1=update, 2=source edit,
+  //   3=remove/confirm-remove; returns false when that control is hidden or
+  //   disabled.
+  //   focusDefaultAction() focuses the launch action.
+  property bool focusable: true
+
+  function focusControl(control) {
+    if (!control || !control.visible || !control.enabled) return false
+    control.forceActiveFocus()
+    return true
+  }
+
+  function focusRow() {
+    rowLaunchArea.forceActiveFocus()
+    return true
+  }
+
+  function focusLaunch() {
+    return focusControl(launchButton)
+  }
+
+  function focusUpdate() {
+    return focusControl(updateButton)
+  }
+
+  function focusSourceEdit() {
+    return focusControl(sourceRowButton)
+  }
+
+  function focusRemove() {
+    if (rowOuter.confirmRemoveId === rowOuter.modelData.id) {
+      return focusControl(removeConfirmButton)
+    }
+    return focusControl(removeButton)
+  }
+
+  function focusAction(index) {
+    if (index === 0) return focusLaunch()
+    if (index === 1) return focusUpdate()
+    if (index === 2) return focusSourceEdit()
+    if (index === 3) return focusRemove()
+    return false
+  }
+
+  function focusDefaultAction() {
+    return focusLaunch()
+  }
+
+  // MF16: render the manager class through Model.managersByName()/labelKey
+  // with the raw manager name as fallback (newer backend manager).
+  function managerLabel(managerName) {
+    var raw = String(managerName === null || managerName === undefined
+      ? "" : managerName)
+    if (raw === "") return ""
+    var info = Model.managersByName()[raw]
+    var label = ""
+    if (info && info.labelKey && rowOuter.strings
+        && rowOuter.strings[info.labelKey] !== undefined) {
+      label = String(rowOuter.strings[info.labelKey])
+    }
+    return label !== "" ? label : raw
+  }
+
   width: parent.width
   spacing: Style.spacing.xs
+
+  // MF7/L13: local wrapper for the shell's icon-only PanelActionButton.
+  //  - reads only public PanelActionButton API (`hovered`/`hasCursor`) instead
+  //    of its private `_hot`, so hover/focus colors survive shell changes;
+  //  - exposes the action as a focusable, named accessibility Button;
+  //  - carries the optional "update in progress" arrow animation.
+  component RowActionButton: PanelActionButton {
+    id: actionButton
+    property string iconName: ""
+    property bool pointerHovered: false
+    property bool busy: false
+    focusable: true
+    onHovered: function(isHovered) { pointerHovered = isHovered }
+    Accessible.role: Accessible.Button
+    Accessible.name: tooltipText
+    Accessible.focusable: true
+
+    readonly property color iconColor: actionButton.enabled
+      ? ((actionButton.pointerHovered || actionButton.hasCursor)
+          ? actionButton.hoverColor : actionButton.foreground)
+      : Qt.darker(actionButton.foreground, 2.0)
+
+    ThemeIcon {
+      id: actionIcon
+      anchors.centerIn: parent
+      name: actionButton.iconName
+      size: actionButton.fontSize
+      strokeWidth: 1.75
+      color: actionButton.iconColor
+      transform: Translate {
+        id: iconShift
+        y: 0
+      }
+
+      // Slide+fade loop for an active update job: the arrow floats out the top
+      // and slides back into place, "moving up" without spinning.
+      SequentialAnimation {
+        running: actionButton.busy
+        loops: Animation.Infinite
+
+        ParallelAnimation {
+          NumberAnimation {
+            target: iconShift
+            property: "y"
+            from: 0
+            to: -actionIcon.height * 0.6
+            duration: 220
+            easing.type: Easing.InQuad
+          }
+          NumberAnimation {
+            target: actionIcon
+            property: "opacity"
+            from: 1
+            to: 0
+            duration: 220
+            easing.type: Easing.InQuad
+          }
+        }
+
+        PropertyAction {
+          target: iconShift
+          property: "y"
+          value: actionIcon.height * 0.6
+        }
+
+        ParallelAnimation {
+          NumberAnimation {
+            target: iconShift
+            property: "y"
+            from: actionIcon.height * 0.6
+            to: 0
+            duration: 220
+            easing.type: Easing.OutQuad
+          }
+          NumberAnimation {
+            target: actionIcon
+            property: "opacity"
+            from: 0
+            to: 1
+            duration: 220
+            easing.type: Easing.OutQuad
+          }
+        }
+
+        PauseAnimation { duration: 120 }
+
+        onRunningChanged: if (!running) {
+          iconShift.y = 0
+          actionIcon.opacity = 1
+        }
+      }
+    }
+  }
 
   // Assemble one row line's segments into a single StyledText: every dynamic
   // fragment is escaped (Model.escapeHtml) and accent segments carry the
@@ -90,10 +258,22 @@ Column {
     borderSpec: Border.none()
 
     // Clicking anywhere on the card (outside the action buttons, which stack
-    // above) launches the app.
+    // above) launches the app. Focusable and named so the row itself is a
+    // keyboard/accessibility launch target.
     MouseArea {
+      id: rowLaunchArea
       anchors.fill: parent
       acceptedButtons: Qt.LeftButton
+      activeFocusOnTab: true
+      Accessible.role: Accessible.Button
+      Accessible.name: rowOuter.strings
+        ? rowOuter.strings.launch + (rowOuter.modelData && rowOuter.modelData.name
+            ? ": " + rowOuter.modelData.name : "")
+        : ""
+      Accessible.focusable: true
+      Keys.onReturnPressed: if (rowOuter.enabled) rowOuter.launchRequested()
+      Keys.onEnterPressed: if (rowOuter.enabled) rowOuter.launchRequested()
+      Keys.onSpacePressed: if (rowOuter.enabled) rowOuter.launchRequested()
       onClicked: rowOuter.launchRequested()
     }
 
@@ -108,9 +288,10 @@ Column {
 
       // Extracted icons only when the listing proved EACH candidate
       // sanitised by the CURRENT sanitiser (`icon_safe` is a per-candidate
-      // verdict dict): the shell must never open an unproved file. A .png
+      // verdict dict) and at the exact base the listing verified
+      // (`iconBase`): the shell must never open an unproved file. A .png
       // that fails to DECODE falls through to the next candidate (png then
-      // svg next to the AppImage under .icons/, tabler glyph otherwise).
+      // svg under the app's own .icons/, tabler glyph otherwise).
       Image {
         id: appIcon
         property int iconIndex: 0
@@ -158,6 +339,8 @@ Column {
 
         Text {
           text: rowOuter.modelData.name
+          // Desktop-entry names are untrusted: never rich-detect them.
+          textFormat: Text.PlainText
           color: rowOuter.foreground
           font.family: rowOuter.fontFamily
           font.pixelSize: Style.font.body
@@ -196,12 +379,15 @@ Column {
             rowOuter.jobActive ? rowOuter.progressLabel : ""))
         }
 
-        // Configured update source under the row's meta.
+        // Configured update source under the row's meta, using the manager's
+        // human label (raw class name only as a fallback).
         Text {
           visible: rowOuter.modelData.manager !== ""
           text: rowOuter.modelData.embeddedSource
-            ? Model.formatCount(rowOuter.modelData.manager, rowOuter.strings.sourceEmbedded)
-            : rowOuter.modelData.manager
+            ? Model.formatCount(rowOuter.managerLabel(rowOuter.modelData.manager),
+                rowOuter.strings.sourceEmbedded)
+            : rowOuter.managerLabel(rowOuter.modelData.manager)
+          textFormat: Text.PlainText
           color: rowOuter.dim
           font.family: rowOuter.fontFamily
           font.pixelSize: Style.font.caption
@@ -216,142 +402,45 @@ Column {
         anchors.verticalCenter: parent.verticalCenter
 
         // Launch as an icon-only action with a tooltip.
-        PanelActionButton {
+        RowActionButton {
           id: launchButton
+          iconName: "player-play"
           tooltipText: rowOuter.strings.launch
           foreground: rowOuter.foreground
           hoverColor: Color.accent
           anchors.verticalCenter: parent.verticalCenter
-
-          ThemeIcon {
-            anchors.centerIn: parent
-            name: "player-play"
-            size: launchButton.fontSize
-            strokeWidth: 1.75
-            color: launchButton.enabled
-              ? (launchButton._hot ? launchButton.hoverColor : launchButton.foreground)
-              : Qt.darker(launchButton.foreground, 2.0)
-          }
-
           onClicked: rowOuter.launchRequested()
         }
 
         // One-click update, shown only once a pending release is known. Only
         // THIS row's button dims and loops its arrow while its job runs; other
         // rows update in parallel.
-        PanelActionButton {
+        RowActionButton {
           id: updateButton
+          iconName: "arrow-up"
           // A source that cannot prove its artifact offers no update action:
           // the backend would refuse the install, so the row shows "cannot
           // verify" instead.
           visible: rowOuter.modelData.hasUpdate === true
             && rowOuter.modelData.installable !== false
           enabled: !rowOuter.jobActive
+          busy: rowOuter.jobActive
           tooltipText: rowOuter.strings.updateAction
           foreground: rowOuter.foreground
           hoverColor: Color.accent
           fontFamily: rowOuter.fontFamily
           anchors.verticalCenter: parent.verticalCenter
-
-          ThemeIcon {
-            id: updateIcon
-            anchors.centerIn: parent
-            name: "arrow-up"
-            size: updateButton.fontSize
-            strokeWidth: 1.75
-            color: updateButton.enabled
-              ? (updateButton._hot ? updateButton.hoverColor : updateButton.foreground)
-              : Qt.darker(updateButton.foreground, 2.0)
-
-            // Slide+fade loop: the arrow floats out the top and slides back
-            // into place, "moving up" without a spin (which reads as "loading").
-            // The icon is anchored, so the shift rides a Translate transform
-            // instead of y.
-            transform: Translate {
-              id: updateIconShift
-              y: 0
-            }
-
-            SequentialAnimation {
-              running: rowOuter.jobActive
-              loops: Animation.Infinite
-
-              ParallelAnimation {
-                NumberAnimation {
-                  target: updateIconShift
-                  property: "y"
-                  from: 0
-                  to: -updateIcon.height * 0.6
-                  duration: 220
-                  easing.type: Easing.InQuad
-                }
-                NumberAnimation {
-                  target: updateIcon
-                  property: "opacity"
-                  from: 1
-                  to: 0
-                  duration: 220
-                  easing.type: Easing.InQuad
-                }
-              }
-
-              PropertyAction {
-                target: updateIconShift
-                property: "y"
-                value: updateIcon.height * 0.6
-              }
-
-              ParallelAnimation {
-                NumberAnimation {
-                  target: updateIconShift
-                  property: "y"
-                  from: updateIcon.height * 0.6
-                  to: 0
-                  duration: 220
-                  easing.type: Easing.OutQuad
-                }
-                NumberAnimation {
-                  target: updateIcon
-                  property: "opacity"
-                  from: 0
-                  to: 1
-                  duration: 220
-                  easing.type: Easing.OutQuad
-                }
-              }
-
-              PauseAnimation { duration: 120 }
-
-              // The update can finish mid-loop: park the icon back at
-              // rest when the loop stops.
-              onRunningChanged: if (!running) {
-                updateIconShift.y = 0
-                updateIcon.opacity = 1
-              }
-            }
-          }
-
           onClicked: rowOuter.updateRequested()
         }
 
         // Open this row's inline source editor.
-        PanelActionButton {
+        RowActionButton {
           id: sourceRowButton
+          iconName: "settings"
           tooltipText: rowOuter.strings.sourceEditTooltip
           foreground: rowOuter.foreground
           hoverColor: Color.accent
           anchors.verticalCenter: parent.verticalCenter
-
-          ThemeIcon {
-            anchors.centerIn: parent
-            name: "settings"
-            size: sourceRowButton.fontSize
-            strokeWidth: 1.75
-            color: sourceRowButton.enabled
-              ? (sourceRowButton._hot ? sourceRowButton.hoverColor : sourceRowButton.foreground)
-              : Qt.darker(sourceRowButton.foreground, 2.0)
-          }
-
           onClicked: rowOuter.sourceEditRequested()
         }
 
@@ -360,6 +449,7 @@ Column {
         // the job is installing over the AppImage, so a remove would delete the
         // target under it.
         Button {
+          id: removeConfirmButton
           visible: rowOuter.confirmRemoveId === rowOuter.modelData.id
           text: rowOuter.strings.removeConfirm
           anchors.verticalCenter: parent.verticalCenter
@@ -369,11 +459,16 @@ Column {
           fontSize: Style.font.caption
           implicitHeight: rowOuter.controlHeight
           enabled: !rowOuter.busyRemove && !rowOuter.jobActive
+          focusable: true
+          Accessible.role: Accessible.Button
+          Accessible.name: rowOuter.strings.removeConfirm
+          Accessible.focusable: true
           onClicked: rowOuter.removeRequested()
         }
 
-        PanelActionButton {
+        RowActionButton {
           id: removeButton
+          iconName: "trash"
           visible: rowOuter.confirmRemoveId !== rowOuter.modelData.id
           // same per-row gate as the update button: only THIS row dims
           // while ITS job runs (other rows stay removable)
@@ -383,17 +478,6 @@ Column {
           hoverColor: rowOuter.urgent
           fontFamily: rowOuter.fontFamily
           anchors.verticalCenter: parent.verticalCenter
-
-          ThemeIcon {
-            anchors.centerIn: parent
-            name: "trash"
-            size: removeButton.fontSize
-            strokeWidth: 1.75
-            color: removeButton.enabled
-              ? (removeButton._hot ? removeButton.hoverColor : removeButton.foreground)
-              : Qt.darker(removeButton.foreground, 2.0)
-          }
-
           onClicked: rowOuter.removeRequested()
         }
       }
@@ -418,6 +502,7 @@ Column {
 
       Text {
         text: rowOuter.sourceEditName
+        textFormat: Text.PlainText
         color: rowOuter.foreground
         font.family: rowOuter.fontFamily
         font.pixelSize: Style.font.bodySmall
@@ -434,7 +519,7 @@ Column {
         foreground: rowOuter.foreground
         accent: Color.accent
         fontFamily: rowOuter.fontFamily
-        enabled: !rowOuter.sourceBusy
+        enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
         onPopupOpenChanged: rowOuter.popupOpenChanged(sourceManagerDropdown.popupOpen)
         onChanged: function(value) {
           rowOuter.managerSelected(value)
@@ -473,30 +558,51 @@ Column {
         }
       }
 
+      Text {
+        visible: rowOuter.sourceWarning !== ""
+        text: rowOuter.sourceWarning
+        textFormat: Text.PlainText
+        color: rowOuter.urgent
+        font.family: rowOuter.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+        width: parent.width
+      }
+
       Row {
         spacing: Style.spacing.xs
 
         Button {
           id: sourceSaveButton
           text: rowOuter.strings.sourceSave
-          enabled: !rowOuter.sourceBusy && rowOuter.sourceEditManager !== ""
+          enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
+            && !rowOuter.sourcePrefillFailed
+            && rowOuter.sourceEditManager !== ""
+          focusable: true
           foreground: rowOuter.foreground
           accent: Color.accent
           fontFamily: rowOuter.fontFamily
           fontSize: Style.font.caption
           implicitHeight: rowOuter.controlHeight
+          Accessible.role: Accessible.Button
+          Accessible.name: rowOuter.strings.sourceSave
+          Accessible.focusable: true
           onClicked: rowOuter.sourceSaveRequested()
         }
 
         Button {
           id: sourceUnsetButton
           text: rowOuter.strings.sourceUnset
-          enabled: !rowOuter.sourceBusy
+          enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
+          focusable: true
           foreground: rowOuter.foreground
           accent: Color.accent
           fontFamily: rowOuter.fontFamily
           fontSize: Style.font.caption
           implicitHeight: rowOuter.controlHeight
+          Accessible.role: Accessible.Button
+          Accessible.name: rowOuter.strings.sourceUnset
+          Accessible.focusable: true
           onClicked: rowOuter.sourceUnsetRequested()
         }
       }
@@ -523,10 +629,11 @@ Column {
       font.pixelSize: Style.font.bodySmall
       implicitHeight: Math.max(Style.spacing.controlHeight, Style.font.body + Style.spacing.controlPaddingY * 2)
       width: parent ? parent.width : 0
-      enabled: !rowOuter.sourceBusy
+      enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
       value: rowOuter.sourceEditValues[fieldKey] || ""
       onEdited: function(v) { rowOuter.sourceValueChanged(fieldKey, v) }
       onActiveFocusChanged: rowOuter.fieldFocusChanged(activeFocus ? 1 : -1)
+      onCanceled: rowOuter.sourceCancelRequested()
     }
   }
 
@@ -540,6 +647,7 @@ Column {
 
       Text {
         text: Model.fieldLabel(fieldKey)
+        textFormat: Text.PlainText
         color: rowOuter.foreground
         font.family: rowOuter.fontFamily
         font.pixelSize: Style.font.bodySmall
@@ -550,7 +658,7 @@ Column {
         checked: rowOuter.sourceEditValues[fieldKey] === "true"
         foreground: rowOuter.foreground
         accent: Color.accent
-        enabled: !rowOuter.sourceBusy
+        enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
         anchors.verticalCenter: parent.verticalCenter
         onToggled: rowOuter.sourceValueChanged(fieldKey,
           rowOuter.sourceEditValues[fieldKey] === "true" ? "false" : "true")

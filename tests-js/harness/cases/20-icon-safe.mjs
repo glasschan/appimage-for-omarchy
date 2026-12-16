@@ -56,6 +56,26 @@ export function run() {
     based.iconBase === "/x/.icons/icon" && based.iconSafe.png === true,
     JSON.stringify({ base: based.iconBase, safe: based.iconSafe }))
 
+  // The backend owns the verified base (`icon_base`: an app outside the
+  // managed folder has its icon next to its own path). A non-empty string
+  // overrides local derivation; a missing or non-string value falls back.
+  const overridden = listed({
+    path: "/ext/tool.appimage",
+    icon_base: "/ext/.icons/tool",
+    icon_safe: { png: true }
+  })
+  check("#63 backend icon_base overrides local derivation",
+    overridden.iconBase === "/ext/.icons/tool",
+    overridden.iconBase)
+  const fallback = listed({
+    path: "/ext/tool.appimage",
+    icon_base: null,
+    icon_safe: { png: true }
+  })
+  check("#63 missing backend icon_base falls back to derived base",
+    fallback.iconBase === "/ext/.icons/tool",
+    fallback.iconBase)
+
   // ---- pin: the enforcing expression in AppRow.qml --------------------
   // Both failures below must FAIL the case (test_security_coverage.py
   // reads this file, so the pin itself is CI-covered).

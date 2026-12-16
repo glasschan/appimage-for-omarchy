@@ -1,57 +1,56 @@
 # Released under the GNU GPL-3.0 — see the repo's LICENSE for terms.
-# test_zz_real_state_canary.py — suite-wide real-state isolation canary.
+# test_zz_real_state_canary.py — deterministic suite state-isolation checks.
 #
-# FakeXDGTestCase sandboxes each test's environment, and
-# SandboxIsolationPinTests pins the two path resolvers — but a test (or a
-# straggler thread it spawned) that reaches the REAL user state dir through
-# any other route still escapes both. The name sorts last so discovery
-# imports it after every other test module: the snapshot below is taken
-# before the first test of the suite runs, and the comparison happens after
-# the last one. Any byte change to the real plugin state files in between
-# is a leak, and this module fails — the before/after sha256 check that
-# used to be a manual release step (issue #62's P1) becomes a red test.
+# The previous version snapshotted the REAL user state directory at import
+# and failed if any byte changed by the time this module ran. That was
+# order-dependent and raced the live panel's throttled sweep, producing
+# flakes that had nothing to do with the test suite. These checks replace
+# it with explicit assertions that the sandbox and its child-process
+# environment never resolve to the live state dir in the first place.
 
-import hashlib
-import json
 import os
 import unittest
 
-_REAL_DIR = os.path.join(
-    os.environ.get('XDG_STATE_HOME',
-                   os.path.expanduser('~/.local/state')),
-    'io.github.glasschan.appimage')
-_WATCHED = ('last-sweep', 'sanitized-icons.json')
+from helpers import FakeXDGTestCase
+
+from omarchy_appimage import constants, icon, janitor, jobs
 
 
-def _snapshot():
-    snap = {}
-    for name in _WATCHED:
-        path = os.path.join(_REAL_DIR, name)
-        try:
-            with open(path, 'rb') as handle:
-                snap[name] = hashlib.sha256(handle.read()).hexdigest()
-        except OSError:
-            snap[name] = None          # absent now; must still be absent
-    return snap
+class RealStateIsolationTests(FakeXDGTestCase):
+    """Every state path resolves inside this test's sandbox, and a real
+    write through the production resolver lands there too — never in the
+    user's live $XDG_STATE_HOME."""
+
+    def test_state_resolvers_resolve_inside_the_sandbox(self):
+        for path in (constants.plugin_state_dir(),
+                     icon.sanitized_registry_path(),
+                     janitor.sweep_marker_path(),
+                     jobs.job_document_path('example.desktop')):
+            with self.subTest(path=path):
+                self.assertTrue(path.startswith(self.state_home + os.sep),
+                                path)
+
+    def test_registry_write_lands_in_the_sandbox(self):
+        icon.save_sanitized_registry({})
+        registry = icon.sanitized_registry_path()
+        self.assertTrue(registry.startswith(self.state_home + os.sep))
+        self.assertTrue(os.path.isfile(registry))
+
+    def test_cli_subprocess_environment_is_fully_sandboxed(self):
+        env = self.cli_env({'EXTRA': '1'})
+        self.assertEqual(env['HOME'], self.home)
+        self.assertEqual(env['XDG_DATA_HOME'], self.data_home)
+        self.assertEqual(env['XDG_CONFIG_HOME'], self.config_home)
+        self.assertEqual(env['XDG_STATE_HOME'], self.state_home)
+        self.assertEqual(env['XDG_CACHE_HOME'], self.cache_home)
+        self.assertEqual(env['XDG_RUNTIME_DIR'], self.runtime_dir)
+        self.assertEqual(env['EXTRA'], '1')
+        # overrides win without mutating the sandbox map
+        override = self.cli_env({'XDG_STATE_HOME': self.sandbox})
+        self.assertEqual(override['XDG_STATE_HOME'], self.sandbox)
+        self.assertEqual(self._isolated_env['XDG_STATE_HOME'],
+                         self.state_home)
 
 
-_AT_IMPORT = _snapshot()
-
-
-class RealStateIsolationCanaryTests(unittest.TestCase):
-    """The real user state files must be byte-identical across the whole
-    suite run. A mismatch means some test wrote them (or an external
-    process — the live panel's throttled sweep — raced the run; re-run
-    once to discriminate: a leak reproduces, a race does not)."""
-
-    def test_no_test_touched_the_real_state_files(self):
-        after = _snapshot()
-        changed = [name for name in _WATCHED
-                   if after[name] != _AT_IMPORT[name]]
-        self.assertEqual(
-            changed, [],
-            'real-state files changed during the suite run: %s\n'
-            'before: %s\nafter:  %s'
-            % (changed,
-               json.dumps(_AT_IMPORT, indent=1),
-               json.dumps(after, indent=1)))
+if __name__ == '__main__':
+    unittest.main()

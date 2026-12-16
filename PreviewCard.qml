@@ -33,6 +33,24 @@ BorderSurface {
   signal confirmed()
   signal dismissed()
 
+  // Keyboard focus API for Panel.qml's focus chain (new, additive):
+  //   focusable: true means this card participates in traversal.
+  //   focusAction(index) focuses 0=Confirm, 1=Cancel; returns false when
+  //   that button is disabled.
+  //   focusDefaultAction() focuses Confirm when enabled, else Cancel.
+  property bool focusable: true
+
+  function focusAction(index) {
+    var target = index === 0 ? confirmButton : index === 1 ? cancelButton : null
+    if (!target || !target.enabled) return false
+    target.forceActiveFocus()
+    return true
+  }
+
+  function focusDefaultAction() {
+    return focusAction(0) || focusAction(1)
+  }
+
   width: parent.width
   visible: previewOpen
   implicitHeight: visible ? previewCol.implicitHeight + Style.spacing.sm * 2 : 0
@@ -48,6 +66,9 @@ BorderSurface {
 
     Text {
       text: previewCard.strings.previewTitle
+      // Every line on this card is plain text: app/version/destination/note
+      // derive from desktop entries, user paths and backend copy.
+      textFormat: Text.PlainText
       color: previewCard.foreground
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -56,6 +77,7 @@ BorderSurface {
 
     Text {
       text: previewCard.appLine
+      textFormat: Text.PlainText
       color: previewCard.foreground
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -68,6 +90,7 @@ BorderSurface {
       text: previewCard.previewDoc
         ? Model.formatCount(previewCard.previewDoc.appVersion,
             previewCard.strings.previewVersion) : ""
+      textFormat: Text.PlainText
       color: previewCard.dim
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.caption
@@ -75,6 +98,7 @@ BorderSurface {
 
     Text {
       text: previewCard.destinationLine
+      textFormat: Text.PlainText
       color: previewCard.dim
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.caption
@@ -85,6 +109,7 @@ BorderSurface {
     Text {
       visible: previewCard.previewDoc && previewCard.previewDoc.reducedAssurance
       text: previewCard.strings.previewReducedAssurance
+      textFormat: Text.PlainText
       color: previewCard.urgent
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -97,6 +122,7 @@ BorderSurface {
     // contract designates `note` as panel-copy).
     Text {
       text: previewCard.previewDoc ? previewCard.previewDoc.verificationNote : ""
+      textFormat: Text.PlainText
       color: previewCard.dim
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.caption
@@ -107,6 +133,7 @@ BorderSurface {
     Text {
       visible: previewCard.previewDoc && previewCard.previewDoc.alreadyIntegrated
       text: previewCard.strings.previewAlreadyIntegrated
+      textFormat: Text.PlainText
       color: previewCard.foreground
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.caption
@@ -117,6 +144,7 @@ BorderSurface {
     Text {
       visible: previewCard.previewDoc && previewCard.previewDoc.nameConflict
       text: previewCard.strings.previewNameConflict
+      textFormat: Text.PlainText
       color: previewCard.foreground
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.caption
@@ -128,30 +156,41 @@ BorderSurface {
       spacing: Style.spacing.xs
 
       Button {
+        id: confirmButton
         text: previewCard.strings.previewConfirm
         enabled: !previewCard.busyIntegrate && !previewCard.busyPreview
+        focusable: true
         foreground: previewCard.foreground
         accent: Color.accent
         fontFamily: previewCard.fontFamily
         fontSize: Style.font.bodySmall
         implicitHeight: previewCard.controlHeight
+        Accessible.role: Accessible.Button
+        Accessible.name: previewCard.strings.previewConfirm
+        Accessible.focusable: true
         onClicked: previewCard.confirmed()
       }
 
       Button {
+        id: cancelButton
         text: previewCard.strings.pickerCancel
         enabled: !previewCard.busyIntegrate && !previewCard.busyPreview
+        focusable: true
         foreground: previewCard.foreground
         accent: Color.accent
         fontFamily: previewCard.fontFamily
         fontSize: Style.font.bodySmall
         implicitHeight: previewCard.controlHeight
+        Accessible.role: Accessible.Button
+        Accessible.name: previewCard.strings.pickerCancel
+        Accessible.focusable: true
         onClicked: previewCard.dismissed()
       }
     }
 
     Text {
       text: previewCard.strings.previewKeysHint
+      textFormat: Text.PlainText
       color: previewCard.dim
       font.family: previewCard.fontFamily
       font.pixelSize: Style.font.caption
