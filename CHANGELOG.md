@@ -4,6 +4,101 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### 0.13.0
+
+- **Update-check cadence settings stick.** The interval and delay fields in
+  Settings never wrote back to the panel's working copy, so Save saw no
+  change and sent nothing; the spin fields were also effectively unusable.
+  They are now directly editable text fields with practical step buttons,
+  signal edits through the same path as the other settings, and save as
+  entered.
+- **Errors stay until dismissed.** A successful background listing refresh
+  cleared the error banner, so a failed remove, integrate, or source save
+  vanished within seconds. Listing refreshes no longer clear an unrelated
+  error, and the status timer re-arms when an error clears.
+- **Preview and picker focus behave predictably.** Closing the picker
+  invalidates in-flight preview responses, so a late result can no longer
+  reopen the preview for an unseen app. Opening the picker focuses the path
+  field, and Escape walks back through preview, picker, then panel without
+  installing anything unconfirmed.
+- **Lists update in place.** Model mutations no longer rebuild every row
+  delegate, and the job poll reads only active or just-started jobs, adopts
+  all of them before signalling once, and coalesces redundant panel syncs.
+  Focus and inline editors survive background refreshes.
+- **Removal reports what happened and honours ownership.** Only entries
+  proven to belong to the plugin — a live `apps.ini` record or the plugin's
+  own entry-point `Exec` shape — are listed or removable; a third-party
+  desktop entry that merely points at an AppImage is left alone. Removing an
+  app whose AppImage could not be deleted reports a partial result with the
+  surviving paths instead of claiming success.
+- **Exec environments survive integration.** Environment assignments in an
+  AppImage's desktop entry (`env VAR=...`) are preserved on the installed
+  entry, and desktop actions keep their own environments. Quoting round-trips
+  safely, and arguments containing `=` are no longer mistaken for assignments.
+- **Install paths and names are safe.** Home and XDG paths containing spaces
+  no longer produce desktop entries in a different directory; only the file
+  stem is sanitised. Desktop ids are checked against other XDG applications
+  directories and plugin records so a new app cannot overwrite or shadow an
+  existing launcher.
+- **Keep-both updates keep their source.** When a KEEP update installs a new
+  copy alongside the old one, the update source is copied to the new record
+  and only the replaced entry's verdict is retired, so the new copy keeps
+  updating.
+- **Multi-architecture releases pick the right asset.** Release asset
+  selection now treats aarch64/arm64 hosts symmetrically with x86_64, so a
+  release shipping both architectures updates instead of reporting none.
+- **GitHub and forge URLs are matched accurately.** Hosts are normalised
+  (case, trailing dot, ports) so authentic GitHub URLs cannot fall into
+  reduced-assurance handling, and percent-encoded owners, tags, and asset
+  names are decoded for matching while the download URL stays exact. Known
+  providers fail closed rather than silently downgrading verification.
+- **Plain static URLs are clear about being check-only.** Saving a static
+  source without a `.zsync` control file warns that it cannot be verified or
+  installed, and the badge/update actions ignore entries marked not
+  installable.
+- **Background updates and Update all stay in sync.** A background job that
+  proves an app updated retires its pending update even while the panel is
+  closed, so no phantom badge remains. The Update all queue now lives in the
+  engine-wide store and survives a panel close, and consent cards handle long
+  lists and keyboard confirmation safely.
+- **Listing reads are read-only and polls are cheaper.** `--list-installed`
+  no longer performs repairs; an explicit `--repair-entries` write path does.
+  `apps.ini`, update state, and installs are guarded by cross-process locks
+  and per-invocation caching, ELF and process probes avoid duplicate reads
+  and spawns, and installed-file checks use a cheap identity pre-filter.
+- **Installs are transactional and serialized.** A failed icon, desktop
+  entry, or record write rolls back the new AppImage and icon instead of
+  leaving an orphan. Concurrent integrations are serialized by an install
+  lock, and the install plan's source identity is checked at copy time
+  rather than trusting a second path resolution.
+- **Icon gate, process attribution, and tokenised names line up.** The
+  listing returns the exact icon paths it verified and QML loads only those.
+  FUSE child processes are attributed by mount and process ancestry, with
+  ambiguity refusing signals instead of matching by basename. A short or
+  truncated ELF header reports an unknown architecture, and squashed symlink
+  resolution has hop and cycle guards.
+- **Security hardening.** State and job directories default to `0700`,
+  config/state/job files to `0600`; temporary downloads, trash metadata, and
+  job logs use exclusive/no-follow creation and fd-based truncation; desktop
+  values reject all C0 controls; extractor metadata reads have aggregate
+  byte and candidate caps and external extraction checks quotas before
+  unpacking; untrusted names render as plain text.
+- **Update checks no longer probe hardcoded third-party hosts.** A check
+  contacts only the configured update sources and classifies network
+  failures per source, so a self-hosted GitLab or Forgejo works even when
+  GitHub or Fedora is unreachable.
+- **CI, release, tests, and docs hardened.** CI compiles every QML entry
+  point with real Quickshell in a pinned Arch container under headless sway
+  (a skipped compile fails the job), extends the property gate to local
+  component `id.member` references, tests Python 3.11 through 3.14 with the
+  zstd CLI fallback, and shares `manifest-check.py` across CI and release.
+  Tests are hermetic (generated squashfs fixtures, sandboxed XDG state),
+  release packaging is reproducible with a SHA256, tag parity is verified
+  for both tag pushes and dry runs, and release permissions are read-only
+  except for publishing. The plugin version now comes solely from
+  `manifest.json`, with updated contract, README, provenance notices, and
+  dev-only lint/editor config.
+
 ### 0.12.1
 
 - **Closed-panel notices are dismissed with the panel.** In-panel status
