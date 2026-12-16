@@ -59,8 +59,13 @@ docker run --rm \
     # pacman 7 seccomp sandbox is unavailable under qemu/older container
     # seccomp profiles; filesystem sandbox is already disabled in the image.
     sed -i "s/^#DisableSandboxSyscalls/DisableSandboxSyscalls/" /etc/pacman.conf
-    pacman -Syu --noconfirm quickshell git sway >/dev/null
+    pacman -Syu --noconfirm quickshell git sway libcap >/dev/null
     pacman -Q quickshell git sway >&2
+    # Arch sway carries cap_sys_nice=ep; the Docker bounding set on
+    # GitHub-hosted runners omits CAP_SYS_NICE, making execve fail with
+    # EPERM. This is an ephemeral CI container and headless sway needs no
+    # capability.
+    setcap -r "$(command -v sway)"
     git clone --depth 1 --branch "$OMARCHY_TAG" --filter=blob:none --sparse \
       "$OMARCHY_REPO" /opt/omarchy >/dev/null 2>&1
     git -C /opt/omarchy sparse-checkout set shell/Commons shell/Ui >/dev/null

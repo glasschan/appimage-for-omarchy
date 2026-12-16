@@ -4,6 +4,15 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### 0.13.1
+
+- **Reliable QML compile gate on GitHub-hosted runners.** The pinned Arch
+  container's `sway` package carries `cap_sys_nice=ep`; GitHub runners run
+  containers without `CAP_SYS_NICE` in the bounding set, so `execve` failed
+  with `Operation not permitted` and the release never reached packaging.
+  The container now strips that file capability before launching headless
+  sway. Also ignores the local `.codegraph/` tool cache.
+
 ### 0.13.0
 
 - **Update-check cadence settings stick.** The interval and delay fields in
