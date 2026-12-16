@@ -18,10 +18,13 @@ set -euo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd -- "$REPO_ROOT"
 
-# Pinned base image: archlinux:base-20261213.0.638843.
+# Pinned base image: archlinux:base-20261213.0.638843 (digest verified
+# against Docker Hub registry). Override with QML_COMPILE_IMAGE.
 IMAGE="${QML_COMPILE_IMAGE:-archlinux@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c}"
 # Pinned Omarchy shell module source (only shell/Commons and shell/Ui are
-# fetched; v4.6.1 matches the reviewed shell contract).
+# fetched; v4.6.1 matches the reviewed shell contract and exists upstream).
+# Override with QML_COMPILE_OMARCHY_REPO / QML_COMPILE_OMARCHY_TAG.
+OMARCHY_REPO="${QML_COMPILE_OMARCHY_REPO:-https://github.com/omacom/omarchy.git}"
 OMARCHY_TAG="${QML_COMPILE_OMARCHY_TAG:-v4.6.1}"
 
 if ! command -v docker >/dev/null 2>&1; then
@@ -33,6 +36,7 @@ docker run --rm \
   -v "$REPO_ROOT:/repo:ro" \
   -w /repo \
   -e OMARCHY_TAG="$OMARCHY_TAG" \
+  -e OMARCHY_REPO="$OMARCHY_REPO" \
   -e QML_COMPILE_REQUIRE=1 \
   -e QT_QPA_PLATFORM=offscreen \
   -e QT_QPA_PLATFORMTHEME= \
@@ -41,7 +45,7 @@ docker run --rm \
   "$IMAGE" bash -euo pipefail -c '
     pacman -Syu --noconfirm quickshell git >/dev/null
     git clone --depth 1 --branch "$OMARCHY_TAG" --filter=blob:none --sparse \
-      https://github.com/omacom/omarchy.git /opt/omarchy >/dev/null 2>&1
+      "$OMARCHY_REPO" /opt/omarchy >/dev/null 2>&1
     git -C /opt/omarchy sparse-checkout set shell/Commons shell/Ui >/dev/null
     export OMARCHY_PATH=/opt/omarchy
     runtime="$(mktemp -d)"
