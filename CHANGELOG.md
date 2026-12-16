@@ -4,6 +4,14 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### 0.13.2
+
+- **Release publishing works without a checkout.** The publish job only
+  downloads the built artifact and has no git checkout, so
+  `gh release create` failed with `fatal: not a git repository` after all
+  tests and packaging passed. The publish step now passes
+  `--repo "$GITHUB_REPOSITORY"` explicitly.
+
 ### 0.13.1
 
 - **Reliable QML compile gate on GitHub-hosted runners.** The pinned Arch

@@ -269,5 +269,6 @@ jobs:
 
           gh release create "$RELEASE_TAG" \
             "$asset_zip" "$asset_sha" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "AppImage for Omarchy $VERSION" \
             --notes-file "$notes"
