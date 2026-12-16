@@ -25,6 +25,9 @@ squashfs-root/
 # --- Node (tests-js harness) --------------------------------------------
 node_modules/
 
+# --- Local tooling caches -------------------------------------------------
+.codegraph/
+
 # --- Editors & OS --------------------------------------------------------
 .vscode/
 .idea/
