@@ -14,8 +14,8 @@
 #
 # Quickshell is not part of the stock CI runner image. The maintainer's
 # machine has it installed; CI/release run this script inside a pinned Arch
-# container (scripts/ci/qml-compile-container.sh) with the offscreen Qt
-# platform and QML_COMPILE_REQUIRE=1. Locally without quickshell the script
+# container (scripts/ci/qml-compile-container.sh) under a headless sway
+# Wayland compositor and QML_COMPILE_REQUIRE=1. Locally without quickshell the script
 # SKIPS (exit 0); in CI (CI=true or QML_COMPILE_REQUIRE=1) a SKIP is a hard
 # failure so the compile gate can never silently disappear.
 set -euo pipefail

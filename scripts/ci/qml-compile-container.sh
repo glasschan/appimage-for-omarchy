@@ -4,8 +4,8 @@
 # CI/release runners do not ship Quickshell or the Omarchy shell modules.
 # This script runs the runtime QML compile gate inside a pinned Arch Linux
 # container (Quickshell is in Arch's extra repo) with pinned Omarchy
-# Commons/Ui modules, using Quickshell's offscreen Qt platform so no
-# compositor or display session is required.
+# Commons/Ui modules, using a headless sway Wayland compositor with the
+# pixman software renderer so no display session is required.
 #
 # qml-compile-check.sh is invoked with QML_COMPILE_REQUIRE=1, so a missing
 # engine, missing modules or a headless failure is a hard failure — the gate
@@ -50,7 +50,6 @@ docker run --rm \
   -e OMARCHY_REPO="$OMARCHY_REPO" \
   -e ARCHIVE_DATE="$ARCHIVE_DATE" \
   -e QML_COMPILE_REQUIRE=1 \
-  -e QT_QPA_PLATFORM=offscreen \
   -e QT_QPA_PLATFORMTHEME= \
   -e QT_STYLE_OVERRIDE= \
   -e QT_QUICK_BACKEND=software \

@@ -20,8 +20,8 @@
 #   qml-gates        — local QML component property + id.member gate
 #                      (scripts/ci/qml-property-gate.sh)
 #   qml-compile      — real Quickshell compile of every QML entry point in
-#                      a pinned Arch container using the offscreen Qt
-#                      platform; skips fail the job (no silent skip)
+#                      a pinned Arch container under headless sway; skips
+#                      fail the job (no silent skip)
 name: CI
 
 on:
