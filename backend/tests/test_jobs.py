@@ -45,7 +45,7 @@ class _DocPoller(threading.Thread):
         self.registry_samples = [] # extractor.temp_dirs_snapshot() over time
         self.parse_errors = 0
         self.first_sample = threading.Event()  # set on the first parse
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
 
     def _sample_once(self):
         try:
@@ -63,11 +63,11 @@ class _DocPoller(threading.Thread):
         self.first_sample.set()
 
     def run(self):
-        while not self._stop.wait(self.interval):
+        while not self._stop_event.wait(self.interval):
             self._sample_once()
 
     def stop(self):
-        self._stop.set()
+        self._stop_event.set()
         self.join(timeout=5)
         # the writer may have published its terminal rewrite after the
         # loop's last tick: sample once more, synchronously, so the
