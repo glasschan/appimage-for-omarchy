@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Commons
 import qs.Ui
+import "lib/Model.js" as Model
 
 // "Update all" consent card. Pure view: the panel owns the pinned app list,
 // the derived wording (Model.updateAllSummary) and the batch spawn queue.
@@ -24,6 +25,11 @@ BorderSurface {
   // long batch can never push the process line, Confirm, or Cancel off-card.
   // Additive (default 2); raise it to show more names.
   property int maxAppsLines: 2
+  // F31: number of apps in the batch and how many names the summary hides.
+  property int appCount: 0
+  property int moreCount: 0
+  // Local disclosure state: "Show all" expands the elided apps line.
+  property bool expanded: false
   property var strings
   property color foreground
   property color dim
@@ -54,6 +60,9 @@ BorderSurface {
 
   width: parent.width
   visible: updateAllOpen
+  onUpdateAllOpenChanged: {
+    if (!updateAllOpen) expanded = false
+  }
   implicitHeight: visible ? updateAllCol.implicitHeight + Style.spacing.sm * 2 : 0
   color: Util.alpha(urgent, 0.09)
   borderSpec: Border.flat(Util.alpha(urgent, 0.45), Math.max(1, Style.normalBorderWidth))
@@ -83,9 +92,36 @@ BorderSurface {
       font.family: updateAllCard.fontFamily
       font.pixelSize: Style.font.bodySmall
       wrapMode: Text.WordWrap
-      maximumLineCount: updateAllCard.maxAppsLines
-      elide: Text.ElideRight
+      maximumLineCount: updateAllCard.expanded ? 1000 : updateAllCard.maxAppsLines
+      elide: updateAllCard.expanded ? Text.ElideNone : Text.ElideRight
       width: parent.width
+    }
+
+    Text {
+      visible: updateAllCard.moreCount > 0 && !updateAllCard.expanded
+      text: Model.formatCount(updateAllCard.moreCount, updateAllCard.strings.moreApps)
+      textFormat: Text.PlainText
+      color: updateAllCard.dim
+      font.family: updateAllCard.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    Button {
+      id: expandButton
+      visible: updateAllCard.appCount > 3
+      text: updateAllCard.expanded
+        ? updateAllCard.strings.showFewerApps
+        : Model.formatCount(updateAllCard.appCount, updateAllCard.strings.showAllApps)
+      focusable: true
+      foreground: updateAllCard.foreground
+      accent: Color.accent
+      fontFamily: updateAllCard.fontFamily
+      fontSize: Style.font.caption
+      implicitHeight: updateAllCard.controlHeight
+      Accessible.role: Accessible.Button
+      Accessible.name: text
+      Accessible.focusable: true
+      onClicked: updateAllCard.expanded = !updateAllCard.expanded
     }
 
     Text {

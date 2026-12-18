@@ -17,12 +17,24 @@ Item {
   property int editDelay: 5
   property var pendingSettingKeys: []
 
+  readonly property bool settingsDirty: {
+    var settings = panel.modelApi.state.settings
+    return editEnabled !== settings.enabled
+      || editInterval !== settings.intervalMinutes
+      || editDelay !== settings.delayMinutes
+  }
+
   // Pour the store's settings into the card's working copies.
   function mirrorEditFields() {
     var settings = panel.modelApi.state.settings
     editEnabled = settings.enabled
     editInterval = settings.intervalMinutes
     editDelay = settings.delayMinutes
+  }
+
+  function discardSettings() {
+    mirrorEditFields()
+    panel.settingsOpen = false
   }
 
   // Re-read --settings from the backend so the card shows truth (opening

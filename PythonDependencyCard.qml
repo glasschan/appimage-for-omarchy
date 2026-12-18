@@ -55,6 +55,16 @@ BorderSurface {
       width: parent.width
     }
 
+    Text {
+      text: pythonCard.strings.pythonInstallCommandText
+      textFormat: Text.PlainText
+      color: pythonCard.foreground
+      font.family: "monospace"
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WrapAnywhere
+      width: parent.width
+    }
+
     Button {
       width: parent.width
       text: pythonCard.installingPython

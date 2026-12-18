@@ -46,8 +46,6 @@ Panel {
   // slow portal is never reaped while the backend still considers the dialog
   // alive.
   readonly property int pickTimeoutMs: 600000
-  // How long the two-click remove confirmation stays armed.
-  readonly property int confirmResetMs: 4000
   // Grace before the post-launch refresh so `ps` can see the new process.
   readonly property int launchSettleMs: 1500
   // Launch failure: execDetached cannot report the AppImage runtime's own
@@ -147,6 +145,7 @@ Panel {
   property bool busyUpdates: false
   property string lastError: ""
   property string statusText: ""
+  property bool statusSticky: false
   property var unsubscribe: null
   property var pendingIds: []
 
@@ -204,6 +203,10 @@ Panel {
   property bool sourcePrefillFailed: false
   // Static-URL source warning shown to the user while composing a source.
   property string sourceWarning: ""
+  // Inline source editor error (save/unset/static refusal), shown in the row.
+  property string sourceError: ""
+  // Two-click "Remove source" confirmation: holds the editor's desktop_id.
+  property string sourceUnsetConfirmId: ""
   // Focus count over EVERY editable text field. PanelKeyCatcher must hand
   // raw keys to whichever field is typing and be blocked while one holds
   // focus: its Keys handler CONSUMES every key it is handed, so an unblocked
@@ -355,6 +358,8 @@ Panel {
     if (jobsBusy !== anyJob) jobsBusy = anyJob
     if (lastError !== Model.state.lastError) lastError = Model.state.lastError
     if (statusText !== Model.state.status) statusText = Model.state.status
+    var nextSticky = Model.state.statusSticky === true
+    if (statusSticky !== nextSticky) statusSticky = nextSticky
     var nextPending = Model.pendingUpdateIds()
     var samePending = nextPending.length === pendingIds.length
     if (samePending) {
@@ -435,12 +440,16 @@ Panel {
   // source editor > settings > close panel. Inline editors dismiss before
   // the panel so Escape/outside-click never destroys work in progress.
   function routeEscape() {
+    if (root.confirmRemoveId !== "") {
+      root.confirmRemoveId = ""
+      return
+    }
     if (root.forceQuitId !== "") root.dismissForceQuit()
     else if (root.updateAllOpen) root.dismissUpdateAll()
     else if (root.previewOpen) root.dismissPreview()
     else if (root.pickerOpen) root.closePicker()
     else if (root.sourceEditId !== "") root.closeSourceEditor()
-    else if (root.settingsOpen) root.settingsOpen = false
+    else if (root.settingsOpen) root.settingsCtl.discardSettings()
     else root.requestClose()
   }
 
@@ -545,8 +554,9 @@ Panel {
       return
     }
     if (result.stderr !== "" || result.stdout !== "") {
-      Model.setError(detail(strings.backendFailed + ": "
-        + Backend.elide(result.stderr || result.stdout)), subject)
+      console.warn("[appimage] " + what + ": "
+        + (result.stderr || result.stdout))
+      Model.setError(detail(Model.backendFailureCopy()), subject)
       return
     }
     Model.setError(detail(strings.backendFailed + " (" + what + ")"), subject)
@@ -661,11 +671,9 @@ Panel {
     if (root.jobActive(item.id)) return
     if (confirmRemoveId !== item.id) {
       confirmRemoveId = item.id
-      confirmResetTimer.restart()
       return
     }
     confirmRemoveId = ""
-    confirmResetTimer.stop()
     if (Model.snapshot().busy.remove) return
     Model.setBusy("remove", true)
     callBackend(["--remove", item.id, "--yes", "--json"], null, function(result) {
@@ -675,6 +683,7 @@ Panel {
         if (action.result === "removed") {
           Model.removeById(item.id)
           Model.clearError()
+          Model.setStatus(strings.removedToTrash)
         } else {
           reportFailure(result, "remove", item)
         }
@@ -788,6 +797,10 @@ Panel {
 
   function toggleSettings() {
     if (settingsOpen) {
+      if (settingsCtl.settingsDirty) {
+        Model.setStatus(strings.settingsUnsaved)
+        return
+      }
       settingsOpen = false
       closeSourceEditor()
       return
@@ -804,12 +817,27 @@ Panel {
 
   // Delegating wrappers: the per-app source editor lives in
   // PanelSourceEditor.qml.
-  function openSourceEditor(item) { return sourceEditorCtl.openSourceEditor(item) }
+  function openSourceEditor(item) {
+    if (settingsOpen && settingsCtlRef.settingsDirty) {
+      Model.setStatus(strings.settingsUnsaved)
+      return
+    }
+    return sourceEditorCtl.openSourceEditor(item)
+  }
   function closeSourceEditor() { return sourceEditorCtl.closeSourceEditor() }
   function setSourceValue(key, value) { return sourceEditorCtl.setSourceValue(key, value) }
   function selectSourceManager(value) { return sourceEditorCtl.selectManager(value) }
   function saveSource() { return sourceEditorCtl.saveSource() }
   function unsetSource() { return sourceEditorCtl.unsetSource() }
+  function requestSourceUnset() {
+    if (sourceEditId === "") return
+    if (sourceUnsetConfirmId !== sourceEditId) {
+      sourceUnsetConfirmId = sourceEditId
+      return
+    }
+    sourceUnsetConfirmId = ""
+    sourceEditorCtl.unsetSource()
+  }
 
   // Delegating wrappers: the picker/preview/drop cluster lives in
   // PanelIntegrate.qml.
@@ -924,13 +952,6 @@ Panel {
     id: backendTimer
     repeat: false
     onTriggered: Backend.handleTimeout(root.runCtx)
-  }
-
-  Timer {
-    id: confirmResetTimer
-    interval: root.confirmResetMs
-    repeat: false
-    onTriggered: root.confirmRemoveId = ""
   }
 
   Timer {
@@ -1183,40 +1204,6 @@ Panel {
             }
           }
 
-          // ---- Force-quit confirm card -----------------------------------
-          ForceQuitCard {
-            id: forceQuitCard
-            forceQuitId: root.forceQuitId
-            forceQuitName: root.forceQuitName
-            forceQuitPids: root.forceQuitPids
-            jobActive: root.jobActive(root.forceQuitId)
-            strings: root.strings
-            foreground: root.foreground
-            dim: root.dim
-            urgent: root.urgent
-            fontFamily: root.fontFamily
-            controlHeight: root.controlHeight
-            onConfirmed: root.confirmForceQuit()
-            onDismissed: root.dismissForceQuit()
-          }
-
-          // ---- "Update all" consent card ---------------------------------
-          UpdateAllCard {
-            id: updateAllCard
-            updateAllOpen: root.updateAllOpen
-            appsLine: root.updateAllSummary.appsLine
-            processLine: root.updateAllSummary.processLine
-            confirmEnabled: root.pendingIds.length > 0
-            strings: root.strings
-            foreground: root.foreground
-            dim: root.dim
-            urgent: root.urgent
-            fontFamily: root.fontFamily
-            controlHeight: root.controlHeight
-            onConfirmed: root.confirmUpdateAll()
-            onDismissed: root.dismissUpdateAll()
-          }
-
           // ---- Python dependency card (authorized install) ----------------
           PythonDependencyCard {
             id: pythonCard
@@ -1286,6 +1273,7 @@ Panel {
             editEnabled: settingsCtl.editEnabled
             editInterval: settingsCtl.editInterval
             editDelay: settingsCtl.editDelay
+            dirty: settingsCtl.settingsDirty
             strings: root.strings
             foreground: root.foreground
             dim: root.dim
@@ -1390,6 +1378,9 @@ Panel {
                     sourceLoading: root.sourceLoading
                     sourcePrefillFailed: root.sourcePrefillFailed
                     sourceWarning: root.sourceWarning
+                    sourceError: root.sourceError
+                    sourceUnsetArmed: root.sourceEditId !== ""
+                      && root.sourceUnsetConfirmId === root.sourceEditId
                     managerOptions: root.managerOptions
                     strings: root.strings
                     foreground: root.foreground
@@ -1400,9 +1391,10 @@ Panel {
                     onLaunchRequested: root.launchItem(modelData)
                     onUpdateRequested: root.requestUpdate(modelData)
                     onRemoveRequested: root.requestRemove(modelData)
+                    onRemoveCancelRequested: root.confirmRemoveId = ""
                     onSourceEditRequested: root.openSourceEditor(modelData)
                     onSourceSaveRequested: root.saveSource()
-                    onSourceUnsetRequested: root.unsetSource()
+                    onSourceUnsetRequested: root.requestSourceUnset()
                     onSourceCancelRequested: root.routeEscape()
                     onSourceValueChanged: function(key, value) {
                       root.setSourceValue(key, value)
@@ -1422,6 +1414,93 @@ Panel {
                 }
               }
             }
+
+            Rectangle {
+              id: listScrollThumb
+              visible: listFlick.contentHeight > listFlick.height
+              width: Style.space(4)
+              radius: width / 2
+              color: Util.alpha(root.foreground, 0.35)
+              anchors.right: parent.right
+              height: visible
+                ? Math.max(Style.space(24),
+                    listFlick.height * listFlick.height / listFlick.contentHeight)
+                : 0
+              y: {
+                if (!visible) return 0
+                var maxScroll = listFlick.contentHeight - listFlick.height
+                if (maxScroll <= 0) return 0
+                return (listFlick.height - height)
+                  * (listFlick.contentY / maxScroll)
+              }
+            }
+          }
+
+          // ---- Footer shortcut hint --------------------------------------
+          Text {
+            visible: root.items.length > 0
+            width: parent.width
+            text: root.strings.shortcutsHint
+            textFormat: Text.PlainText
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            horizontalAlignment: Text.AlignHCenter
+          }
+        }
+      }
+
+      // ---- Modal overlay: force-quit and Update-all consent cards -------
+      Rectangle {
+        id: modalScrim
+        anchors.fill: parent
+        visible: root.forceQuitId !== "" || root.updateAllOpen
+        color: Util.alpha(Color.background, 0.55)
+
+        MouseArea {
+          anchors.fill: parent
+          acceptedButtons: Qt.AllButtons
+          onClicked: {}
+        }
+
+        Column {
+          id: modalCol
+          anchors.centerIn: parent
+          width: Math.min(parent.width - card.padding * 2, Style.space(420))
+          spacing: Style.spacing.md
+
+          ForceQuitCard {
+            id: forceQuitCard
+            forceQuitId: root.forceQuitId
+            forceQuitName: root.forceQuitName
+            forceQuitPids: root.forceQuitPids
+            jobActive: root.jobActive(root.forceQuitId)
+            strings: root.strings
+            foreground: root.foreground
+            dim: root.dim
+            urgent: root.urgent
+            fontFamily: root.fontFamily
+            controlHeight: root.controlHeight
+            onConfirmed: root.confirmForceQuit()
+            onDismissed: root.dismissForceQuit()
+          }
+
+          UpdateAllCard {
+            id: updateAllCard
+            updateAllOpen: root.updateAllOpen
+            appsLine: root.updateAllSummary.appsLine
+            processLine: root.updateAllSummary.processLine
+            appCount: root.updateAllSummary.appCount
+            moreCount: root.updateAllSummary.moreCount
+            confirmEnabled: root.pendingIds.length > 0
+            strings: root.strings
+            foreground: root.foreground
+            dim: root.dim
+            urgent: root.urgent
+            fontFamily: root.fontFamily
+            controlHeight: root.controlHeight
+            onConfirmed: root.confirmUpdateAll()
+            onDismissed: root.dismissUpdateAll()
           }
         }
       }
@@ -1493,9 +1572,11 @@ Panel {
   // Re-evaluated on lastError changes too: clearing an error while a status
   // was already showing must arm the timer again instead of sticking.
   function syncStatusTimer() {
-    if (root.statusText !== "" && root.lastError === "") statusTimer.restart()
+    if (root.statusText !== "" && root.lastError === ""
+        && !root.statusSticky) statusTimer.restart()
     else statusTimer.stop()
   }
   onStatusTextChanged: root.syncStatusTimer()
   onLastErrorChanged: root.syncStatusTimer()
+  onStatusStickyChanged: root.syncStatusTimer()
 }

@@ -42,6 +42,8 @@ Column {
   property bool sourceLoading: false
   property bool sourcePrefillFailed: false
   property string sourceWarning: ""
+  property string sourceError: ""
+  property bool sourceUnsetArmed: false
   property var managerOptions: []
   property var strings
   property color foreground
@@ -54,6 +56,7 @@ Column {
   signal launchRequested()
   signal updateRequested()
   signal removeRequested()
+  signal removeCancelRequested()
   signal sourceEditRequested()
   signal sourceSaveRequested()
   signal sourceUnsetRequested()
@@ -185,7 +188,7 @@ Column {
             target: iconShift
             property: "y"
             from: 0
-            to: -actionIcon.height * 0.6
+            to: -actionIcon.height * 0.35
             duration: 220
             easing.type: Easing.InQuad
           }
@@ -202,14 +205,14 @@ Column {
         PropertyAction {
           target: iconShift
           property: "y"
-          value: actionIcon.height * 0.6
+          value: actionIcon.height * 0.35
         }
 
         ParallelAnimation {
           NumberAnimation {
             target: iconShift
             property: "y"
-            from: actionIcon.height * 0.6
+            from: actionIcon.height * 0.35
             to: 0
             duration: 220
             easing.type: Easing.OutQuad
@@ -254,10 +257,14 @@ Column {
     width: parent.width
     implicitHeight: rowContent.implicitHeight + Style.spacing.sm * 2
     radius: Style.cornerRadius
-    color: Style.normalFillFor(rowOuter.foreground, Color.accent, rowOuter.urgent)
+    color: rowLaunchArea.containsMouse
+      ? Util.alpha(Color.accent, 0.08)
+      : Style.normalFillFor(rowOuter.foreground, Color.accent, rowOuter.urgent)
     borderSpec: rowLaunchArea.activeFocus
       ? Border.controlSpec("focus", rowOuter.foreground, Color.accent)
-      : Border.none()
+      : rowLaunchArea.containsMouse
+        ? Border.flat(Util.alpha(Color.accent, 0.35), Math.max(1, Style.normalBorderWidth))
+        : Border.none()
 
     // Clicking anywhere on the card (outside the action buttons, which stack
     // above) launches the app. Focusable and named so the row itself is a
@@ -265,6 +272,8 @@ Column {
     MouseArea {
       id: rowLaunchArea
       anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
       acceptedButtons: Qt.LeftButton
       activeFocusOnTab: true
       Accessible.role: Accessible.Button
@@ -279,14 +288,22 @@ Column {
       onClicked: rowOuter.launchRequested()
     }
 
-    Row {
+    Item {
       id: rowContent
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
       anchors.leftMargin: Style.spacing.sm
       anchors.rightMargin: Style.spacing.sm
-      spacing: Style.spacing.sm
+      implicitHeight: Math.max(textCol.implicitHeight,
+        actionsRow.implicitHeight, iconSlot.height)
+
+      Item {
+        id: iconSlot
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: Style.font.body * 1.7
+        height: width
 
       // Extracted icons only when the listing proved EACH candidate
       // sanitised by the CURRENT sanitiser (`icon_safe` is a per-candidate
@@ -314,7 +331,7 @@ Column {
         // A refresh can shrink the candidate list: reset the index so a stale
         // one cannot point past the new list.
         onIconCandidatesChanged: iconIndex = 0
-        anchors.verticalCenter: parent.verticalCenter
+        anchors.centerIn: parent
         visible: iconIndex < iconCandidates.length
         source: visible ? iconCandidates[iconIndex] : ""
         width: Style.font.body * 1.7
@@ -328,16 +345,21 @@ Column {
 
       ThemeIcon {
         visible: !appIcon.visible || appIcon.status === Image.Error
-        anchors.verticalCenter: parent.verticalCenter
+        anchors.centerIn: parent
         name: "cube-unfolded"
         size: Style.font.body * 1.7
         color: rowOuter.dim
       }
+      }
 
       Column {
+        id: textCol
         spacing: Style.spacing.xxs
         anchors.verticalCenter: parent.verticalCenter
-        width: parent.width - actionsRow.width - Style.space(34) - Style.spacing.sm * 2
+        anchors.left: iconSlot.right
+        anchors.right: actionsRow.left
+        anchors.leftMargin: Style.spacing.sm
+        anchors.rightMargin: Style.spacing.sm
 
         Text {
           text: rowOuter.modelData.name
@@ -381,14 +403,11 @@ Column {
             rowOuter.jobActive ? rowOuter.progressLabel : ""))
         }
 
-        // Configured update source under the row's meta, using the manager's
-        // human label (raw class name only as a fallback).
+        // Configured update source under the row's meta. Hidden while this
+        // row's job runs so the live progress line keeps priority.
         Text {
-          visible: rowOuter.modelData.manager !== ""
-          text: rowOuter.modelData.embeddedSource
-            ? Model.formatCount(rowOuter.managerLabel(rowOuter.modelData.manager),
-                rowOuter.strings.sourceEmbedded)
-            : rowOuter.managerLabel(rowOuter.modelData.manager)
+          visible: !rowOuter.jobActive
+          text: Model.sourceLine(rowOuter.modelData, rowOuter.strings)
           textFormat: Text.PlainText
           color: rowOuter.dim
           font.family: rowOuter.fontFamily
@@ -401,6 +420,7 @@ Column {
       Row {
         id: actionsRow
         spacing: Style.spacing.xxs
+        anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
 
         // Launch as an icon-only action with a tooltip.
@@ -466,6 +486,23 @@ Column {
           Accessible.name: rowOuter.strings.removeConfirm
           Accessible.focusable: true
           onClicked: rowOuter.removeRequested()
+        }
+
+        Button {
+          id: removeCancelButton
+          visible: rowOuter.confirmRemoveId === rowOuter.modelData.id
+          text: rowOuter.strings.pickerCancel
+          anchors.verticalCenter: parent.verticalCenter
+          foreground: rowOuter.foreground
+          accent: Color.accent
+          fontFamily: rowOuter.fontFamily
+          fontSize: Style.font.caption
+          implicitHeight: rowOuter.controlHeight
+          focusable: true
+          Accessible.role: Accessible.Button
+          Accessible.name: rowOuter.strings.pickerCancel
+          Accessible.focusable: true
+          onClicked: rowOuter.removeCancelRequested()
         }
 
         RowActionButton {
@@ -561,6 +598,17 @@ Column {
       }
 
       Text {
+        visible: rowOuter.sourceError !== ""
+        text: rowOuter.sourceError
+        textFormat: Text.PlainText
+        color: rowOuter.urgent
+        font.family: rowOuter.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+        width: parent.width
+      }
+
+      Text {
         visible: rowOuter.sourceWarning !== ""
         text: rowOuter.sourceWarning
         textFormat: Text.PlainText
@@ -594,16 +642,18 @@ Column {
 
         Button {
           id: sourceUnsetButton
-          text: rowOuter.strings.sourceUnset
+          text: rowOuter.sourceUnsetArmed
+            ? rowOuter.strings.sourceUnsetConfirm
+            : rowOuter.strings.sourceUnset
           enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
           focusable: true
           foreground: rowOuter.foreground
-          accent: Color.accent
+          accent: rowOuter.sourceUnsetArmed ? rowOuter.urgent : Color.accent
           fontFamily: rowOuter.fontFamily
           fontSize: Style.font.caption
           implicitHeight: rowOuter.controlHeight
           Accessible.role: Accessible.Button
-          Accessible.name: rowOuter.strings.sourceUnset
+          Accessible.name: text
           Accessible.focusable: true
           onClicked: rowOuter.sourceUnsetRequested()
         }

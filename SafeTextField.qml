@@ -63,6 +63,21 @@ TextField {
   // Paste guard rails: hard byte cap, one paste in flight at a time.
   property int pasteMaxChars: 4096
   readonly property bool pasteInFlight: pasteProc.running
+  // User-facing failure copy for a fail-closed paste (cleared after a short
+  // timer or on the next successful paste).
+  property string pasteMessage: ""
+
+  Timer {
+    id: pasteMessageTimer
+    interval: 3000
+    repeat: false
+    onTriggered: root.pasteMessage = ""
+  }
+
+  ToolTip.visible: root.pasteMessage !== ""
+  ToolTip.text: root.pasteMessage
+  ToolTip.delay: 0
+  ToolTip.timeout: -1
 
   // Tab moves through the panel's focusable controls instead of being
   // swallowed by the readOnly TextInput.
@@ -209,6 +224,11 @@ TextField {
 
   property int _pasteBytes: 0
 
+  function _pasteFailed() {
+    root.pasteMessage = "Paste failed — clipboard is empty, not text, or too large."
+    pasteMessageTimer.restart()
+  }
+
   function _pasteFromClipboard() {
     if (pasteProc.running) return
     _pasteBytes = 0
@@ -236,17 +256,53 @@ TextField {
     onExited: function(exitCode) {
       // Fail closed on every abnormal path: timeout kill, missing helper,
       // non-text clipboard, or a stream we killed at the cap.
-      if (exitCode !== 0) return
-      if (root._pasteBytes > root.pasteMaxChars) return
+      if (exitCode !== 0) { root._pasteFailed(); return }
+      if (root._pasteBytes > root.pasteMaxChars) { root._pasteFailed(); return }
       var out = pasteStdout.text
-      if (out === "" || out.length > root.pasteMaxChars) return
+      if (out === "" || out.length > root.pasteMaxChars) { root._pasteFailed(); return }
       // Single-line field: embedded newlines become spaces.
       out = out.replace(/[\r\n]+/g, " ")
       if (root.digitsOnly) {
         out = out.replace(/[^0-9]/g, "")
-        if (out === "") return
+        if (out === "") { root._pasteFailed(); return }
       }
+      root.pasteMessage = ""
       root._replaceSelection(out)
+    }
+  }
+
+  // ---- right-click context menu ------------------------------------------
+
+  TapHandler {
+    acceptedButtons: Qt.RightButton
+    onTapped: contextMenu.popup()
+  }
+
+  Menu {
+    id: contextMenu
+
+    MenuItem {
+      text: "Paste"
+      enabled: root.enabled
+      onTriggered: root._pasteFromClipboard()
+    }
+    MenuItem {
+      text: "Copy"
+      enabled: root.selectedText.length > 0
+      onTriggered: root.copy()
+    }
+    MenuItem {
+      text: "Cut"
+      enabled: root.selectedText.length > 0
+      onTriggered: {
+        root.copy()
+        root._replaceSelection("")
+      }
+    }
+    MenuItem {
+      text: "Select All"
+      enabled: root.text.length > 0
+      onTriggered: root.selectAll()
     }
   }
 }

@@ -17,6 +17,7 @@ BorderSurface {
   // Rendered state (owned by Panel.qml).
   property bool settingsOpen: false
   property bool settingsBusy: false
+  property bool dirty: false
   property bool editEnabled: true
   // Cadence working copies (bound from Panel's editInterval/editDelay).
   property int editInterval: 360
@@ -109,6 +110,16 @@ BorderSurface {
     }
 
     Text {
+      text: settingsCard.strings.settingsRangesHint
+      textFormat: Text.PlainText
+      color: settingsCard.dim
+      font.family: settingsCard.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+      width: parent.width
+    }
+
+    Text {
       text: settingsCard.strings.notificationsOnNewUpdates
       textFormat: Text.PlainText
       color: settingsCard.dim
@@ -118,13 +129,22 @@ BorderSurface {
       width: parent.width
     }
 
+    Text {
+      visible: settingsCard.dirty
+      text: settingsCard.strings.settingsDirtyLabel
+      textFormat: Text.PlainText
+      color: Color.accent
+      font.family: settingsCard.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+
     Row {
       spacing: Style.spacing.xs
 
       Button {
         id: settingsSaveButton
         text: settingsCard.strings.settingsSave
-        enabled: !settingsCard.settingsBusy
+        enabled: !settingsCard.settingsBusy && settingsCard.dirty
         focusable: true
         foreground: settingsCard.foreground
         accent: Color.accent

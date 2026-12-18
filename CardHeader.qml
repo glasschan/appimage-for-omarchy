@@ -135,7 +135,8 @@ Item {
       fontFamily: cardHeader.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
-      tooltipText: cardHeader.pickerOpen ? cardHeader.strings.pickerCancel : cardHeader.strings.integrate
+      tooltipText: (cardHeader.pickerOpen ? cardHeader.strings.pickerCancel
+        : cardHeader.strings.integrate) + " (i)"
       implicitWidth: cardHeader.buttonWidth(integrateButton, integrateRow.implicitWidth)
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
@@ -151,6 +152,17 @@ Item {
           size: Style.font.icon
           strokeWidth: 1.75
           color: integrateButton.foreground
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Text {
+          text: cardHeader.pickerOpen
+            ? cardHeader.strings.pickerCancel
+            : cardHeader.strings.integrate
+          textFormat: Text.PlainText
+          color: integrateButton.foreground
+          font.family: cardHeader.fontFamily
+          font.pixelSize: Style.font.bodySmall
           anchors.verticalCenter: parent.verticalCenter
         }
       }
@@ -169,7 +181,7 @@ Item {
       fontFamily: cardHeader.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
-      tooltipText: cardHeader.strings.refresh
+      tooltipText: cardHeader.strings.refresh + " (r)"
       implicitWidth: cardHeader.buttonWidth(refreshButton, refreshRow.implicitWidth)
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
@@ -205,7 +217,7 @@ Item {
       fontFamily: cardHeader.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
-      tooltipText: cardHeader.strings.checkUpdates
+      tooltipText: cardHeader.strings.checkUpdates + " (u)"
       implicitWidth: cardHeader.buttonWidth(checkUpdatesButton, checkUpdatesRow.implicitWidth)
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
@@ -234,6 +246,7 @@ Item {
     Button {
       id: updateAllButton
       text: ""
+      visible: cardHeader.pendingIds.length > 0
       enabled: cardHeader.pendingIds.length > 0
       focusable: true
       anchors.verticalCenter: parent.verticalCenter
@@ -267,6 +280,14 @@ Item {
       }
 
       onClicked: cardHeader.updateAllClicked()
+    }
+
+    // Thin vertical divider separating the update cluster from pin/settings.
+    Rectangle {
+      width: 1
+      height: Math.max(1, cardHeader.controlHeight * 0.6)
+      anchors.verticalCenter: parent.verticalCenter
+      color: Util.alpha(cardHeader.dim, 0.4)
     }
 
     // Pin toggle: flips the overlay into a compact floating window

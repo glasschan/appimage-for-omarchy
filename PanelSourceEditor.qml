@@ -45,15 +45,23 @@ Item {
     if (text === "") return ""
     var path = text.split("#")[0].split("?")[0]
     if (/\.zsync$/i.test(path)) return ""
-    return panel.strings.managerStatic + ": " + panel.strings.cannotVerify
-      + " (.zsync)"
+    return panel.modelApi.staticUrlWarning()
   }
 
   function refreshStaticWarning(url) {
+    var oldWarning = panel.sourceWarning
     var warning = staticWarningFor(panel.sourceEditManager, url)
     panel.sourceWarning = warning
-    if (warning !== "") panel.modelApi.setTransientStatus(warning)
-    else panel.modelApi.noteOutcome(panel.sourceEditId)
+    if (warning !== "") {
+      panel.sourceError = ""
+      panel.modelApi.setStatus(warning, true)
+      return
+    }
+    if (oldWarning !== "" && panel.modelApi.state.statusSticky === true) {
+      panel.modelApi.clearStatus()
+    } else {
+      panel.modelApi.noteOutcome(panel.sourceEditId)
+    }
   }
 
   // Seed the manager dropdown (empty = no source configured) and blank field
@@ -74,6 +82,8 @@ Item {
     userEditedManager = false
     userEditedKeys = {}
     panel.sourceWarning = ""
+    panel.sourceError = ""
+    panel.sourceUnsetConfirmId = ""
     rebuildSourceEditValues()
     panel.sourceEditId = item.id
     // Switched rows empty the previous row's Repeater model, which destroys its
@@ -279,6 +289,8 @@ Item {
     panel.sourceLoading = false
     panel.sourcePrefillFailed = false
     panel.sourceWarning = ""
+    panel.sourceError = ""
+    panel.sourceUnsetConfirmId = ""
     if (panel.modelApi.snapshot().status === panel.strings.loading) {
       panel.modelApi.clearStatus()
     }
@@ -314,6 +326,7 @@ Item {
     userEditedKeys = {}
     panel.sourceEditManager = value
     panel.sourcePrefillFailed = false
+    panel.sourceError = ""
     panel.modelApi.noteOutcome(panel.sourceEditId)
     rebuildSourceEditValues()
     if (value === "StaticFileUpdater") {
@@ -329,9 +342,31 @@ Item {
     // object (both outside a typing session).
     panel.sourceEditValues[key] = value
     userEditedKeys[key] = true
+    panel.sourceError = ""
     if (panel.sourceEditManager === "StaticFileUpdater" && key === "url") {
       refreshStaticWarning(value)
     }
+  }
+
+  // Plain-language failure copy for the inline source error; raw stderr only
+  // ever reaches console.warn so diagnostics never leak into the UI.
+  function sourceFailureMessage(result) {
+    if (result.wait === true) return panel.strings.operationBusy
+    if (result.timedOut) return panel.strings.timeout
+    if (result.spawnFailed || result.error === "no-backend-command") {
+      return panel.strings.backendMissing
+    }
+    var doc = Backend.parseJson(result.stdout)
+    if (doc && doc.result === "error" && doc.error) return String(doc.error)
+    return panel.modelApi.backendFailureCopy()
+  }
+
+  function reportSourceFailure(result, what) {
+    var raw = result && (result.stderr || result.stdout)
+    if (raw && String(raw) !== "") {
+      console.warn("[appimage] " + what + " failed: " + String(raw))
+    }
+    panel.sourceError = sourceFailureMessage(result)
   }
 
   // Persist the edited source. argv keeps every token a single literal: ids,
@@ -353,7 +388,7 @@ Item {
         // A plain static URL is check-only: refuse the misleading save so the
         // user learns it cannot verify or install updates.
         panel.sourceWarning = warning
-        panel.modelApi.setError(warning, editId)
+        panel.sourceError = ""
         return
       }
     }
@@ -377,11 +412,12 @@ Item {
     panel.callBackend(args, null, function(result) {
       panel.sourceBusy = false
       if (result.ok) {
+        panel.sourceError = ""
         panel.modelApi.setStatus(panel.strings.sourceSaved)
         panel.modelApi.clearError()
         if (panel.sourceEditId === editId) closeSourceEditor()
       } else {
-        panel.reportFailure(result, "set-update-source")
+        reportSourceFailure(result, "set-update-source")
       }
       // Manager names ride on --list-installed; refresh the rows.
       panel.refresh()
@@ -397,11 +433,12 @@ Item {
         function(result) {
       panel.sourceBusy = false
       if (result.ok) {
+        panel.sourceError = ""
         panel.modelApi.setStatus(panel.strings.sourceUnsetDone)
         panel.modelApi.clearError()
         if (panel.sourceEditId === editId) closeSourceEditor()
       } else {
-        panel.reportFailure(result, "set-update-source")
+        reportSourceFailure(result, "set-update-source")
       }
       panel.refresh()
     })
