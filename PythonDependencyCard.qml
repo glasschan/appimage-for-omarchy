@@ -60,11 +60,15 @@ BorderSurface {
       text: pythonCard.installingPython
         ? pythonCard.strings.installingPython : pythonCard.strings.installPython
       enabled: !pythonCard.installingPython
+      focusable: true
       foreground: pythonCard.foreground
       accent: Color.accent
       fontFamily: pythonCard.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: pythonCard.controlHeight
+      Accessible.role: Accessible.Button
+      Accessible.name: text
+      Accessible.focusable: true
       onClicked: pythonCard.installRequested()
     }
   }

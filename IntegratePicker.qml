@@ -160,7 +160,8 @@ BorderSurface {
         id: fieldLoader
         active: pickerCard.pickerOpen
         width: parent.width - pickerBrowseButton.width
-          - pickerGoButton.width - Style.spacing.xs * 2
+          - (pickerCard.previewOpen ? 0 : pickerGoButton.width)
+          - Style.spacing.xs * (pickerCard.previewOpen ? 1 : 2)
         sourceComponent: pickerFieldComp
       }
 
@@ -187,10 +188,12 @@ BorderSurface {
       // in-flight copy while busy.
       Button {
         id: pickerGoButton
+        // While the preview card is open it owns the one primary confirm
+        // action; a second identical Confirm in this row was ambiguous.
+        visible: !pickerCard.previewOpen
         text: pickerCard.busyIntegrate ? pickerCard.strings.integrateWorking
           : (pickerCard.busyPreview ? pickerCard.strings.previewChecking
-            : (pickerCard.previewOpen ? pickerCard.strings.previewConfirm
-              : pickerCard.strings.pickerGo))
+            : pickerCard.strings.pickerGo)
         enabled: !pickerCard.pickerBusy && pickerCard.pickerPath.trim() !== ""
         focusable: true
         anchors.verticalCenter: parent.verticalCenter

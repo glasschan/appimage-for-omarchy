@@ -160,7 +160,7 @@ Column {
     readonly property color iconColor: actionButton.enabled
       ? ((actionButton.pointerHovered || actionButton.hasCursor)
           ? actionButton.hoverColor : actionButton.foreground)
-      : Qt.darker(actionButton.foreground, 2.0)
+      : Util.alpha(actionButton.foreground, 0.4)
 
     ThemeIcon {
       id: actionIcon
@@ -255,7 +255,9 @@ Column {
     implicitHeight: rowContent.implicitHeight + Style.spacing.sm * 2
     radius: Style.cornerRadius
     color: Style.normalFillFor(rowOuter.foreground, Color.accent, rowOuter.urgent)
-    borderSpec: Border.none()
+    borderSpec: rowLaunchArea.activeFocus
+      ? Border.controlSpec("focus", rowOuter.foreground, Color.accent)
+      : Border.none()
 
     // Clicking anywhere on the card (outside the action buttons, which stack
     // above) launches the app. Focusable and named so the row itself is a
@@ -605,6 +607,22 @@ Column {
           Accessible.focusable: true
           onClicked: rowOuter.sourceUnsetRequested()
         }
+
+        Button {
+          id: sourceCancelButton
+          text: rowOuter.strings.pickerCancel
+          enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
+          focusable: true
+          foreground: rowOuter.foreground
+          accent: Color.accent
+          fontFamily: rowOuter.fontFamily
+          fontSize: Style.font.caption
+          implicitHeight: rowOuter.controlHeight
+          Accessible.role: Accessible.Button
+          Accessible.name: rowOuter.strings.pickerCancel
+          Accessible.focusable: true
+          onClicked: rowOuter.sourceCancelRequested()
+        }
       }
     }
   }
@@ -620,20 +638,33 @@ Column {
   Component {
     id: sourceStringFieldComp
 
-    SafeTextField {
+    Column {
       property string fieldKey: ""
-      placeholderText: Model.fieldLabel(fieldKey)
-      foreground: rowOuter.foreground
-      accent: Color.accent
-      font.family: rowOuter.fontFamily
-      font.pixelSize: Style.font.bodySmall
-      implicitHeight: Math.max(Style.spacing.controlHeight, Style.font.body + Style.spacing.controlPaddingY * 2)
       width: parent ? parent.width : 0
-      enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
-      value: rowOuter.sourceEditValues[fieldKey] || ""
-      onEdited: function(v) { rowOuter.sourceValueChanged(fieldKey, v) }
-      onActiveFocusChanged: rowOuter.fieldFocusChanged(activeFocus ? 1 : -1)
-      onCanceled: rowOuter.sourceCancelRequested()
+      spacing: Style.spacing.xxs
+
+      Text {
+        text: Model.fieldLabel(fieldKey)
+        textFormat: Text.PlainText
+        color: rowOuter.dim
+        font.family: rowOuter.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      SafeTextField {
+        width: parent.width
+        foreground: rowOuter.foreground
+        accent: Color.accent
+        font.family: rowOuter.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        implicitHeight: Math.max(Style.spacing.controlHeight, Style.font.body + Style.spacing.controlPaddingY * 2)
+        enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
+        value: rowOuter.sourceEditValues[fieldKey] || ""
+        Accessible.name: Model.fieldLabel(fieldKey)
+        onEdited: function(v) { rowOuter.sourceValueChanged(fieldKey, v) }
+        onActiveFocusChanged: rowOuter.fieldFocusChanged(activeFocus ? 1 : -1)
+        onCanceled: rowOuter.sourceCancelRequested()
+      }
     }
   }
 
@@ -659,6 +690,7 @@ Column {
         foreground: rowOuter.foreground
         accent: Color.accent
         enabled: !rowOuter.sourceBusy && !rowOuter.sourceLoading
+        Accessible.name: Model.fieldLabel(fieldKey)
         anchors.verticalCenter: parent.verticalCenter
         onToggled: rowOuter.sourceValueChanged(fieldKey,
           rowOuter.sourceEditValues[fieldKey] === "true" ? "false" : "true")

@@ -120,14 +120,14 @@ export function run() {
       })).items[0]
       const identity = Model.rowIdentityMeta(item)
       const status = Model.rowStatusMeta(item, "0% · 0 B / 232.1 MB")
-      check("#row-meta: the identity line is the version and the running dot",
-        identity.map((s) => s.text).join("|") === "1.4.235|● running",
+      check("#row-meta: the identity line is the version and the running state",
+        identity.map((s) => s.text).join("|") === "1.4.235|running",
         identity.map((s) => s.text).join("|"))
       check("#row-meta: the identity line's accent flags",
         identity.map((s) => s.accent).join(",") === "false,true",
         identity.map((s) => s.accent).join(","))
       check("#row-meta: the status line is the pending release and the progress",
-        status.map((s) => s.text).join("|") === "⬆ v1.4.237 available|0% · 0 B / 232.1 MB",
+        status.map((s) => s.text).join("|") === "v1.4.237 available|0% · 0 B / 232.1 MB",
         status.map((s) => s.text).join("|"))
       check("#row-meta: the status line's accent flags",
         status.map((s) => s.accent).join(",") === "true,true",

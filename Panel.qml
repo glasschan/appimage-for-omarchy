@@ -263,7 +263,7 @@ Panel {
 
   readonly property var strings: Model.strings
   readonly property color foreground: Color.popups.text
-  readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property color dim: Util.alpha(foreground, 0.68)
   readonly property color urgent: Color.urgent
   readonly property string fontFamily: Style.font.family
   readonly property real controlHeight: Style.font.icon
@@ -432,12 +432,15 @@ Panel {
 
   // Single Escape route shared by the key catcher and every inline field's
   // cancel signal: force-quit card > update-all card > preview > picker >
-  // close panel.
+  // source editor > settings > close panel. Inline editors dismiss before
+  // the panel so Escape/outside-click never destroys work in progress.
   function routeEscape() {
     if (root.forceQuitId !== "") root.dismissForceQuit()
     else if (root.updateAllOpen) root.dismissUpdateAll()
     else if (root.previewOpen) root.dismissPreview()
     else if (root.pickerOpen) root.closePicker()
+    else if (root.sourceEditId !== "") root.closeSourceEditor()
+    else if (root.settingsOpen) root.settingsOpen = false
     else root.requestClose()
   }
 
@@ -1013,7 +1016,7 @@ Panel {
       anchors.fill: parent
       visible: !root.pinned
       acceptedButtons: Qt.AllButtons
-      onClicked: root.requestClose()
+      onClicked: root.routeEscape()
     }
 
     BorderSurface {

@@ -89,15 +89,16 @@ Item {
   width: parent.width
   implicitHeight: headerRow.implicitHeight
 
-  Row {
+  Item {
     id: headerRow
     anchors.left: parent.left
     anchors.right: parent.right
-    spacing: Style.spacing.controlGap
+    implicitHeight: Math.max(headerText.implicitHeight, actionsRow.implicitHeight)
 
     Column {
       id: headerText
       spacing: Style.spacing.xxs
+      anchors.left: parent.left
       anchors.verticalCenter: parent.verticalCenter
 
       Text {
@@ -118,7 +119,11 @@ Item {
       }
     }
 
-    Item { width: 1; height: 1; anchors.verticalCenter: parent.verticalCenter }
+    Row {
+      id: actionsRow
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.spacing.controlGap
 
     Button {
       id: integrateButton
@@ -237,7 +242,9 @@ Item {
       fontFamily: cardHeader.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
-      tooltipText: cardHeader.strings.updateAllTooltip
+      tooltipText: cardHeader.pendingIds.length > 0
+        ? cardHeader.strings.updateAllTooltip + " (" + cardHeader.pendingIds.length + ")"
+        : cardHeader.strings.updateAllTooltip
       implicitWidth: cardHeader.buttonWidth(updateAllButton, updateAllRow.implicitWidth)
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
@@ -253,7 +260,7 @@ Item {
           size: Style.font.icon
           strokeWidth: 1.75
           color: updateAllButton.enabled
-            ? updateAllButton.foreground
+            ? Color.accent
             : cardHeader.dim
           anchors.verticalCenter: parent.verticalCenter
         }
@@ -289,7 +296,7 @@ Item {
           name: "pin"
           size: Style.font.icon
           strokeWidth: 1.75
-          color: pinButton.foreground
+          color: cardHeader.pinned ? Color.accent : pinButton.foreground
           anchors.verticalCenter: parent.verticalCenter
         }
       }
@@ -329,6 +336,7 @@ Item {
       }
 
       onClicked: cardHeader.settingsClicked()
+    }
     }
   }
 }

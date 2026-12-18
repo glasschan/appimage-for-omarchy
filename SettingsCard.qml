@@ -77,8 +77,7 @@ BorderSurface {
       spacing: Style.spacing.sm
 
       Text {
-        text: settingsCard.editEnabled ? settingsCard.strings.enabledLabel
-          : settingsCard.strings.disabledLabel
+        text: settingsCard.strings.settingsAutoCheck
         textFormat: Text.PlainText
         color: settingsCard.foreground
         font.family: settingsCard.fontFamily
@@ -97,9 +96,7 @@ BorderSurface {
         accent: Color.accent
         enabled: !settingsCard.settingsBusy
         anchors.verticalCenter: parent.verticalCenter
-        Accessible.name: settingsCard.editEnabled
-          ? settingsCard.strings.enabledLabel
-          : settingsCard.strings.disabledLabel
+        Accessible.name: settingsCard.strings.settingsAutoCheck
         onToggled: settingsCard.enableToggled()
       }
     }
@@ -121,20 +118,38 @@ BorderSurface {
       width: parent.width
     }
 
-    Button {
-      id: settingsSaveButton
-      text: settingsCard.strings.settingsSave
-      enabled: !settingsCard.settingsBusy
-      focusable: true
-      foreground: settingsCard.foreground
-      accent: Color.accent
-      fontFamily: settingsCard.fontFamily
-      fontSize: Style.font.caption
-      implicitHeight: settingsCard.controlHeight
-      Accessible.name: settingsCard.strings.settingsSave
-      onClicked: {
-        if (settingsNumbersLoader.item) settingsNumbersLoader.item.commitAll()
-        settingsCard.saveRequested()
+    Row {
+      spacing: Style.spacing.xs
+
+      Button {
+        id: settingsSaveButton
+        text: settingsCard.strings.settingsSave
+        enabled: !settingsCard.settingsBusy
+        focusable: true
+        foreground: settingsCard.foreground
+        accent: Color.accent
+        fontFamily: settingsCard.fontFamily
+        fontSize: Style.font.caption
+        implicitHeight: settingsCard.controlHeight
+        Accessible.name: settingsCard.strings.settingsSave
+        onClicked: {
+          if (settingsNumbersLoader.item) settingsNumbersLoader.item.commitAll()
+          settingsCard.saveRequested()
+        }
+      }
+
+      Button {
+        id: settingsCancelButton
+        text: settingsCard.strings.pickerCancel
+        enabled: !settingsCard.settingsBusy
+        focusable: true
+        foreground: settingsCard.foreground
+        accent: Color.accent
+        fontFamily: settingsCard.fontFamily
+        fontSize: Style.font.caption
+        implicitHeight: settingsCard.controlHeight
+        Accessible.name: settingsCard.strings.pickerCancel
+        onClicked: settingsCard.cancelRequested()
       }
     }
   }
