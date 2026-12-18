@@ -76,8 +76,12 @@ BorderSurface {
   width: parent.width
   visible: pickerOpen
   implicitHeight: visible ? pickerCol.implicitHeight + Style.spacing.sm * 2 : 0
-  color: Util.alpha(Color.accent, 0.06)
-  borderSpec: Border.flat(Util.alpha(Color.accent, 0.35), Math.max(1, Style.normalBorderWidth))
+  color: pickerCard.previewOpen
+    ? Style.normalFillFor(pickerCard.foreground, Color.accent, pickerCard.urgent)
+    : Util.alpha(Color.accent, 0.06)
+  borderSpec: pickerCard.previewOpen
+    ? Border.flat(Util.alpha(Color.accent, 0.25), Math.max(1, Style.normalBorderWidth))
+    : Border.flat(Util.alpha(Color.accent, 0.35), Math.max(1, Style.normalBorderWidth))
   radius: Style.cornerRadius
 
   // Rebuild the Downloads quick-picks whenever the card opens and when a folder
@@ -108,7 +112,7 @@ BorderSurface {
         } catch (e) { /* unreadable entry — skip it */ }
       }
     }
-    pickerFiles = picks
+    pickerFiles = Model.dedupeQuickPicks(picks)
   }
 
   // AppImages found in ~/Downloads and ~/downloads — both spellings
@@ -160,7 +164,8 @@ BorderSurface {
         id: fieldLoader
         active: pickerCard.pickerOpen
         width: parent.width - pickerBrowseButton.width
-          - pickerGoButton.width - Style.spacing.xs * 2
+          - (pickerCard.previewOpen ? 0 : pickerGoButton.width)
+          - Style.spacing.xs * (pickerCard.previewOpen ? 1 : 2)
         sourceComponent: pickerFieldComp
       }
 
@@ -187,10 +192,12 @@ BorderSurface {
       // in-flight copy while busy.
       Button {
         id: pickerGoButton
+        // While the preview card is open it owns the one primary confirm
+        // action; a second identical Confirm in this row was ambiguous.
+        visible: !pickerCard.previewOpen
         text: pickerCard.busyIntegrate ? pickerCard.strings.integrateWorking
           : (pickerCard.busyPreview ? pickerCard.strings.previewChecking
-            : (pickerCard.previewOpen ? pickerCard.strings.previewConfirm
-              : pickerCard.strings.pickerGo))
+            : pickerCard.strings.pickerGo)
         enabled: !pickerCard.pickerBusy && pickerCard.pickerPath.trim() !== ""
         focusable: true
         anchors.verticalCenter: parent.verticalCenter
@@ -231,43 +238,64 @@ BorderSurface {
       font.pixelSize: Style.font.caption
     }
 
-    Flickable {
+    Item {
       visible: pickerCard.pickerFiles.length > 0
       width: parent.width
       height: Math.min(pickCol.implicitHeight, Style.space(132))
-      contentWidth: width
-      contentHeight: pickCol.implicitHeight
-      clip: true
-      boundsBehavior: Flickable.StopAtBounds
-      interactive: contentHeight > height
 
-      Column {
-        id: pickCol
-        width: parent.width
-        spacing: Style.spacing.xxs
+      Flickable {
+        id: pickerFlick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: pickCol.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
 
-        Repeater {
-          id: quickPickRepeater
-          model: pickerCard.pickerFiles
+        Column {
+          id: pickCol
+          width: parent.width
+          spacing: Style.spacing.xxs
 
-          Button {
-            // Plain property + explicit assignment: required delegate properties
-            // are not auto-initialized here (see AppRow's modelData comment).
-            property var modelData: quickPickRepeater.model[index]
-            width: pickCol.width
-            text: modelData.name
-            foreground: pickerCard.foreground
-            accent: Color.accent
-            fontFamily: pickerCard.fontFamily
-            fontSize: Style.font.caption
-            enabled: !pickerCard.pickerBusy
-            focusable: true
-            Accessible.name: modelData.name
-            // Quick-picks ride the same confirm flow: seed the field so the
-            // preview (and a later Confirm) name the exact file.
-            onClicked: pickerCard.quickPicked(modelData.path)
+          Repeater {
+            id: quickPickRepeater
+            model: pickerCard.pickerFiles
+
+            Button {
+              // Plain property + explicit assignment: required delegate properties
+              // are not auto-initialized here (see AppRow's modelData comment).
+              property var modelData: quickPickRepeater.model[index]
+              width: pickCol.width
+              text: modelData.name
+              tooltipText: modelData.path
+              foreground: pickerCard.foreground
+              accent: Color.accent
+              fontFamily: pickerCard.fontFamily
+              fontSize: Style.font.caption
+              enabled: !pickerCard.pickerBusy
+              focusable: true
+              Accessible.name: modelData.name
+              // Quick-picks ride the same confirm flow: seed the field so the
+              // preview (and a later Confirm) name the exact file.
+              onClicked: pickerCard.quickPicked(modelData.path)
+            }
           }
         }
+      }
+
+      // Thin scrollbar thumb: visible only while the quick-pick list overflows.
+      Rectangle {
+        visible: pickerFlick.contentHeight > pickerFlick.height
+        width: Math.max(2, Style.space(3))
+        height: Math.max(Style.space(16),
+          pickerFlick.height * pickerFlick.height
+            / Math.max(1, pickerFlick.contentHeight))
+        radius: width / 2
+        anchors.right: parent.right
+        color: Util.alpha(pickerCard.dim, 0.45)
+        y: (pickerFlick.height - height)
+          * (pickerFlick.contentY
+            / Math.max(1, pickerFlick.contentHeight - pickerFlick.height))
       }
     }
 

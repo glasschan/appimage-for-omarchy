@@ -89,15 +89,16 @@ Item {
   width: parent.width
   implicitHeight: headerRow.implicitHeight
 
-  Row {
+  Item {
     id: headerRow
     anchors.left: parent.left
     anchors.right: parent.right
-    spacing: Style.spacing.controlGap
+    implicitHeight: Math.max(headerText.implicitHeight, actionsRow.implicitHeight)
 
     Column {
       id: headerText
       spacing: Style.spacing.xxs
+      anchors.left: parent.left
       anchors.verticalCenter: parent.verticalCenter
 
       Text {
@@ -118,7 +119,11 @@ Item {
       }
     }
 
-    Item { width: 1; height: 1; anchors.verticalCenter: parent.verticalCenter }
+    Row {
+      id: actionsRow
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.spacing.controlGap
 
     Button {
       id: integrateButton
@@ -130,7 +135,8 @@ Item {
       fontFamily: cardHeader.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
-      tooltipText: cardHeader.pickerOpen ? cardHeader.strings.pickerCancel : cardHeader.strings.integrate
+      tooltipText: (cardHeader.pickerOpen ? cardHeader.strings.pickerCancel
+        : cardHeader.strings.integrate) + " (i)"
       implicitWidth: cardHeader.buttonWidth(integrateButton, integrateRow.implicitWidth)
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
@@ -146,6 +152,17 @@ Item {
           size: Style.font.icon
           strokeWidth: 1.75
           color: integrateButton.foreground
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Text {
+          text: cardHeader.pickerOpen
+            ? cardHeader.strings.pickerCancel
+            : cardHeader.strings.integrate
+          textFormat: Text.PlainText
+          color: integrateButton.foreground
+          font.family: cardHeader.fontFamily
+          font.pixelSize: Style.font.bodySmall
           anchors.verticalCenter: parent.verticalCenter
         }
       }
@@ -164,7 +181,7 @@ Item {
       fontFamily: cardHeader.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
-      tooltipText: cardHeader.strings.refresh
+      tooltipText: cardHeader.strings.refresh + " (r)"
       implicitWidth: cardHeader.buttonWidth(refreshButton, refreshRow.implicitWidth)
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
@@ -200,7 +217,7 @@ Item {
       fontFamily: cardHeader.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
-      tooltipText: cardHeader.strings.checkUpdates
+      tooltipText: cardHeader.strings.checkUpdates + " (u)"
       implicitWidth: cardHeader.buttonWidth(checkUpdatesButton, checkUpdatesRow.implicitWidth)
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
@@ -229,6 +246,7 @@ Item {
     Button {
       id: updateAllButton
       text: ""
+      visible: cardHeader.pendingIds.length > 0
       enabled: cardHeader.pendingIds.length > 0
       focusable: true
       anchors.verticalCenter: parent.verticalCenter
@@ -237,7 +255,9 @@ Item {
       fontFamily: cardHeader.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: cardHeader.controlHeight
-      tooltipText: cardHeader.strings.updateAllTooltip
+      tooltipText: cardHeader.pendingIds.length > 0
+        ? cardHeader.strings.updateAllTooltip + " (" + cardHeader.pendingIds.length + ")"
+        : cardHeader.strings.updateAllTooltip
       implicitWidth: cardHeader.buttonWidth(updateAllButton, updateAllRow.implicitWidth)
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
@@ -253,13 +273,21 @@ Item {
           size: Style.font.icon
           strokeWidth: 1.75
           color: updateAllButton.enabled
-            ? updateAllButton.foreground
+            ? Color.accent
             : cardHeader.dim
           anchors.verticalCenter: parent.verticalCenter
         }
       }
 
       onClicked: cardHeader.updateAllClicked()
+    }
+
+    // Thin vertical divider separating the update cluster from pin/settings.
+    Rectangle {
+      width: 1
+      height: Math.max(1, cardHeader.controlHeight * 0.6)
+      anchors.verticalCenter: parent.verticalCenter
+      color: Util.alpha(cardHeader.dim, 0.4)
     }
 
     // Pin toggle: flips the overlay into a compact floating window
@@ -289,7 +317,7 @@ Item {
           name: "pin"
           size: Style.font.icon
           strokeWidth: 1.75
-          color: pinButton.foreground
+          color: cardHeader.pinned ? Color.accent : pinButton.foreground
           anchors.verticalCenter: parent.verticalCenter
         }
       }
@@ -329,6 +357,7 @@ Item {
       }
 
       onClicked: cardHeader.settingsClicked()
+    }
     }
   }
 }

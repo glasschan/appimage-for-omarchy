@@ -4,6 +4,22 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### 0.14.0
+
+- **Undo the last removal.** Removing an app moves its files to the system
+  Trash and records a removal journal; a new `--undo-remove` verb restores
+  the last removal (files, `apps.ini` record, and update settings). Restore
+  pre-flights every path, refuses to overwrite existing destination files,
+  and rolls back partial moves. The panel's notice banner offers **Undo**
+  after a removal and stays visible across status refreshes.
+- **UI critique pass.** Header actions are right-aligned with tooltips and a
+  divider; rows get clear hover/focus states and a persistent two-click
+  remove arm with Cancel/Esc; settings and source editors guard unsaved
+  changes and Escape dismisses them before the panel; static URL warnings
+  stay sticky; backend errors use plain language; quick-pick options are
+  de-duplicated; SafeTextField gains a bounded context menu with paste
+  feedback; smaller copy and spacing fixes across cards and pickers.
+
 ### 0.13.2
 
 - **Release publishing works without a checkout.** The publish job only

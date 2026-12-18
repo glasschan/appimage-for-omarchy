@@ -9,6 +9,7 @@ import errno
 import logging
 import os
 import shutil
+import stat
 import tempfile
 import urllib.parse
 from datetime import datetime
@@ -156,3 +157,194 @@ def send_to_trash(path: str) -> str:
 
     logging.debug('Trashed %s -> %s', path, dest_path)
     return dest_path
+
+
+_HARDLINK_FALLBACK_ERRNOS = {
+    errno.EXDEV,
+    errno.EPERM,
+    errno.EOPNOTSUPP,
+    getattr(errno, 'ENOTSUP', errno.EOPNOTSUPP),
+    errno.ENOSYS,
+    errno.EMLINK,
+    errno.EINVAL,
+}
+
+
+def _link_then_unlink(src: str, dst: str):
+    os.link(src, dst, follow_symlinks=False)
+    try:
+        os.unlink(src)
+    except BaseException:
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        raise
+
+
+def _copy_then_claim(src: str, dst: str, src_st):
+    parent = os.path.dirname(dst)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent, prefix='.restore-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as out, open(src, 'rb') as inp:
+            fd = -1
+            shutil.copyfileobj(inp, out)
+            out.flush()
+            os.fsync(out.fileno())
+        shutil.copystat(src, tmp_path, follow_symlinks=False)
+        os.chmod(tmp_path, stat.S_IMODE(src_st.st_mode))
+        try:
+            reserve_fd = os.open(
+                dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600)
+        except FileExistsError:
+            raise FileExistsError(dst)
+        os.close(reserve_fd)
+        replaced = False
+        try:
+            os.replace(tmp_path, dst)
+            tmp_path = None
+            replaced = True
+        except BaseException:
+            if not replaced:
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
+            raise
+        try:
+            os.unlink(src)
+        except BaseException:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _move_no_clobber(src: str, dst: str):
+    """Move `src` to `dst` without ever replacing an existing `dst`.
+
+    Same-filesystem moves use a no-follow hardlink + unlink (the link
+    itself is the exclusive claim, so a concurrent file at `dst` raises
+    FileExistsError). Symlinks and cross-device moves fall back to native
+    symlink/copy paths that also claim the destination exclusively and
+    remove any partially created destination when the source unlink
+    fails."""
+    if os.path.lexists(dst):
+        raise FileExistsError(dst)
+    src_st = os.lstat(src)
+    if stat.S_ISLNK(src_st.st_mode):
+        try:
+            _link_then_unlink(src, dst)
+            return
+        except FileExistsError:
+            raise
+        except OSError as e:
+            if e.errno not in _HARDLINK_FALLBACK_ERRNOS:
+                raise
+        target = os.readlink(src)
+        try:
+            os.symlink(target, dst)
+        except FileExistsError:
+            raise FileExistsError(dst)
+        try:
+            os.unlink(src)
+        except BaseException:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
+        return
+    try:
+        _link_then_unlink(src, dst)
+        return
+    except FileExistsError:
+        raise
+    except OSError as e:
+        if e.errno not in _HARDLINK_FALLBACK_ERRNOS:
+            raise
+    _copy_then_claim(src, dst, src_st)
+
+
+def _is_within(path: str, container: str) -> bool:
+    return path == container or path.startswith(container + os.sep)
+
+
+def _validate_restore(trashed_path: str, original_path: str):
+    if not isinstance(trashed_path, str) or not isinstance(original_path, str):
+        raise ValueError('trash paths must be strings')
+    if not trashed_path or '\x00' in trashed_path:
+        raise ValueError('invalid trashed path')
+    if not original_path or '\x00' in original_path:
+        raise ValueError('invalid original path')
+    if not os.path.isabs(original_path):
+        raise ValueError('original path must be absolute')
+
+    trashed_abs = os.path.abspath(trashed_path)
+    files_dir = os.path.abspath(os.path.join(trash_root(), 'files'))
+    if (os.path.dirname(trashed_abs) != files_dir
+            or os.path.basename(trashed_abs) in ('', '.', '..')):
+        raise ValueError('trashed path is not a direct child of Trash/files')
+    if os.path.realpath(os.path.dirname(trashed_abs)) \
+            != os.path.realpath(files_dir):
+        raise ValueError('trashed path is not a direct child of Trash/files')
+
+    st = os.lstat(trashed_abs)
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+        raise ValueError('only regular files and symlinks can be restored')
+
+    original_abs = os.path.abspath(original_path)
+    trash_abs = os.path.abspath(trash_root())
+    trash_real = os.path.realpath(trash_abs)
+    if _is_within(original_abs, trash_abs) \
+            or _is_within(os.path.realpath(original_abs), trash_real):
+        raise ValueError('original path must be outside the Trash')
+
+    parent = os.path.dirname(original_abs)
+    if not os.path.exists(parent):
+        raise FileNotFoundError(parent)
+    if not os.path.isdir(parent):
+        raise NotADirectoryError(parent)
+    if os.path.lexists(original_abs):
+        raise FileExistsError(original_abs)
+    return trashed_abs, original_abs
+
+
+def restore_from_trash(trashed_path: str, original_path: str) -> str:
+    """Move a direct child of Trash/files back to `original_path`.
+
+    The inverse of `send_to_trash`, with the safety checks that implies:
+    only a direct child of Trash/files is accepted, only a regular file or
+    symlink is restored, the original must be absolute and outside the
+    Trash, the destination must not exist and its parent must already
+    exist. The destination is claimed without clobbering, and the matching
+    .trashinfo is removed only after the move succeeds."""
+    trashed_abs, original_abs = _validate_restore(
+        trashed_path, original_path)
+    _move_no_clobber(trashed_abs, original_abs)
+
+    info_path = os.path.join(
+        trash_root(), 'info', os.path.basename(trashed_abs) + '.trashinfo')
+    try:
+        os.unlink(info_path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logging.warning('Could not remove trash info %s: %s', info_path, e)
+
+    logging.debug('Restored %s -> %s', trashed_abs, original_abs)
+    return original_abs

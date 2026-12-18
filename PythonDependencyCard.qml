@@ -55,16 +55,30 @@ BorderSurface {
       width: parent.width
     }
 
+    Text {
+      text: pythonCard.strings.pythonInstallCommandText
+      textFormat: Text.PlainText
+      color: pythonCard.foreground
+      font.family: "monospace"
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WrapAnywhere
+      width: parent.width
+    }
+
     Button {
       width: parent.width
       text: pythonCard.installingPython
         ? pythonCard.strings.installingPython : pythonCard.strings.installPython
       enabled: !pythonCard.installingPython
+      focusable: true
       foreground: pythonCard.foreground
       accent: Color.accent
       fontFamily: pythonCard.fontFamily
       fontSize: Style.font.bodySmall
       implicitHeight: pythonCard.controlHeight
+      Accessible.role: Accessible.Button
+      Accessible.name: text
+      Accessible.focusable: true
       onClicked: pythonCard.installRequested()
     }
   }

@@ -17,6 +17,10 @@ Item {
   property bool previewRequestRunning: false
 
   function openPicker() {
+    if (panel.settingsOpen && panel.settingsCtlRef.settingsDirty) {
+      panel.modelApi.setStatus(panel.strings.settingsUnsaved)
+      return
+    }
     // The settings gear and Integrate close each other: two inline cards
     // would fight for width and keyboard focus.
     panel.settingsOpen = false
