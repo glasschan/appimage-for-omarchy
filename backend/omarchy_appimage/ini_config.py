@@ -94,6 +94,45 @@ class Config:
             cls.write()
 
     @classmethod
+    def snapshot_app_config(cls, el) -> dict:
+        """Capture `app.<md5>` and `app.<md5>.update_manager` for undo.
+
+        Only the two sections belonging to this app are returned; every
+        other section stays untouched in the file and is preserved by
+        restore_app_config's refresh-modify-write."""
+        cls.refresh()
+        h = cls.get_app_hash(el)
+        snapshot = {}
+        for key, suffix in (('app', ''),
+                            ('update_manager', '.update_manager')):
+            section = f'app.{h}{suffix}'
+            if cls.parser.has_section(section):
+                snapshot[key] = dict(cls.parser[section])
+        return snapshot
+
+    @classmethod
+    def restore_app_config(cls, el, snapshot: dict):
+        """Restore a snapshot_app_config() result for this app only.
+
+        Other apps' sections (and any non-app sections) in apps.ini are
+        preserved because the parser is refreshed from disk under the
+        transaction lock before the two owned sections are replaced."""
+        if not isinstance(snapshot, dict):
+            return
+        with cls.transaction():
+            cls.refresh(force=True)
+            h = cls.get_app_hash(el)
+            for key, suffix in (('app', ''),
+                                ('update_manager', '.update_manager')):
+                section = f'app.{h}{suffix}'
+                if cls.parser.has_section(section):
+                    cls.parser.remove_section(section)
+                if key in snapshot and isinstance(snapshot[key], dict):
+                    cls.parser[section] = {
+                        str(k): str(v) for k, v in snapshot[key].items()}
+            cls.write()
+
+    @classmethod
     def iter_app_records(cls):
         """Yield (section_key, config_dict) for every `app.<md5>` record,
         skipping the `app.<md5>.update_manager` sibling sections.

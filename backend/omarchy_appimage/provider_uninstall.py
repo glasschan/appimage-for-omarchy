@@ -36,10 +36,13 @@ class UninstallMixin:
 
         Returns the structured outcome:
         `{'removed': [...], 'skipped': [...], 'errors': [{'path', 'error'}],
-        'surviving': [paths still present]}`."""
+        'surviving': [paths still present], 'trashed': [{'original',
+        'trashed'}]}`. `trashed` records only artifacts actually moved into
+        the FreeDesktop Trash (force-delete and the delete fallback add no
+        entries)."""
         logging.info('Removing %s', el.file_path)
         result = {'removed': [], 'skipped': [], 'errors': [],
-                  'surviving': []}
+                  'surviving': [], 'trashed': []}
 
         def _remember_surviving(path: str):
             if path and os.path.lexists(path) \
@@ -53,29 +56,31 @@ class UninstallMixin:
 
         def _remove(path: str):
             if not path:
-                return 'missing', ''
+                return 'missing', '', None
             try:
                 st = os.lstat(path)
             except FileNotFoundError:
-                return 'missing', ''
+                return 'missing', '', None
             except OSError as e:
-                return 'error', str(e)
+                return 'error', str(e), None
             # only regular files and symlinks qualify
             if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
-                return 'refused', 'refusing to remove non-regular path'
+                return 'refused', 'refusing to remove non-regular path', None
+            trashed_path = None
             try:
                 if force_delete:
                     os.remove(path)
-                    return 'removed', ''
+                    return 'removed', '', None
                 try:
-                    trash.send_to_trash(path)
+                    trashed_path = trash.send_to_trash(path)
                 except Exception as e:
                     logging.warning('Trashing %s failed (%s); removing it '
                                     'instead...', path, e)
                     os.remove(path)
+                    trashed_path = None
             except OSError as e:
-                return 'error', str(e)
-            return 'removed', ''
+                return 'error', str(e), None
+            return 'removed', '', trashed_path
 
         def _inside(real: str, container: str) -> bool:
             return bool(container) and \
@@ -140,9 +145,12 @@ class UninstallMixin:
 
         # 1) the AppImage: recorded path or inside the managed folder
         if appimage_path:
-            status, message = _remove(appimage_path)
+            status, message, trashed_path = _remove(appimage_path)
             if status == 'removed':
                 result['removed'].append(appimage_path)
+                if trashed_path:
+                    result['trashed'].append({
+                        'original': appimage_path, 'trashed': trashed_path})
             elif status in ('refused', 'error'):
                 _add_error(appimage_path, message or
                            'could not remove AppImage')
@@ -160,9 +168,13 @@ class UninstallMixin:
                 or (_inside(real, applications_dir)
                     and _desktop_tied_to_app(desktop_path, real_appimage)))
             if desktop_bound:
-                status, message = _remove(desktop_path)
+                status, message, trashed_path = _remove(desktop_path)
                 if status == 'removed':
                     result['removed'].append(desktop_path)
+                    if trashed_path:
+                        result['trashed'].append({
+                            'original': desktop_path,
+                            'trashed': trashed_path})
                 elif status in ('refused', 'error'):
                     _add_error(desktop_path, message or
                                'could not remove desktop file')
@@ -194,9 +206,12 @@ class UninstallMixin:
             if not bound:
                 logging.warning('not removing unbound icon path: %s', icon)
                 continue
-            status, message = _remove(icon)
+            status, message, trashed_path = _remove(icon)
             if status == 'removed':
                 result['removed'].append(icon)
+                if trashed_path:
+                    result['trashed'].append({
+                        'original': icon, 'trashed': trashed_path})
             elif status == 'refused':
                 logging.warning('refusing to remove non-regular icon '
                                 'path: %s', icon)

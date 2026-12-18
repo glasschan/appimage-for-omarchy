@@ -55,6 +55,10 @@ Commands:
                            desktop id (e.g. neovim.desktop) or the app name
                            (a stale record whose .desktop file is gone is
                            removed by its desktop id too)
+  --undo-remove <target>   Restore the last removed app from the Trash,
+                           including its apps.ini configuration; <target>
+                           must match that removal's desktop id or
+                           AppImage path
   --list-updates           Check every installed app that has an update
                            source for a new release
   --update <target>        Download and install an update (--keep-both
@@ -126,6 +130,7 @@ COMMANDS = {
     'list-installed': listing.cmd_list_installed,
     'repair-entries': listing.cmd_repair_entries,
     'remove': listing.cmd_remove,
+    'undo-remove': listing.cmd_undo_remove,
     'list-updates': checks.cmd_list_updates,
     'update': update.cmd_update,
     'set-update-source': settings.cmd_set_update_source,

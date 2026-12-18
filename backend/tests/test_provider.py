@@ -180,6 +180,35 @@ class UninstallTests(FakeXDGTestCase):
         self.provider.uninstall(el)
         self.assertTrue(stat.S_ISFIFO(os.lstat(fifo).st_mode))
 
+    def test_uninstall_records_trashed_original_to_destination_map(self):
+        el, appimage, desktop, icon = self._element()
+        result = self.provider.uninstall(el)
+
+        self.assertEqual(set(result['removed']), {appimage, desktop, icon})
+        trashed = result['trashed']
+        self.assertEqual(len(trashed), 3)
+        for entry in trashed:
+            self.assertEqual(set(entry), {'original', 'trashed'})
+        by_original = {entry['original']: entry['trashed']
+                       for entry in trashed}
+        self.assertEqual(set(by_original), {appimage, desktop, icon})
+        for original, dest in by_original.items():
+            self.assertEqual(os.path.basename(dest),
+                             os.path.basename(original))
+            self.assertTrue(dest.startswith(self.trash_files + os.sep))
+            self.assertTrue(os.path.isfile(dest))
+            self.assertFalse(os.path.lexists(original))
+
+    def test_force_delete_omits_or_empties_trashed(self):
+        el, appimage, desktop, icon = self._element()
+
+        result = self.provider.uninstall(el, force_delete=True)
+
+        self.assertEqual(set(result['removed']), {appimage, desktop, icon})
+        self.assertEqual(result.get('trashed', []), [])
+        for path in (appimage, desktop, icon):
+            self.assertFalse(os.path.lexists(path))
+
 
 class ProvenanceRecordingTests(FakeXDGTestCase):
     def test_install_records_paths_in_app_config(self):

@@ -11,7 +11,9 @@ import logging
 import os
 import sys
 
-from .. import constants, janitor, jobs, procs, settings, icon
+from .. import constants, janitor, jobs, procs, settings, icon, removal_undo
+from ..ini_config import Config
+from ..provider_types import AppImageListElement, InstalledStatus
 from ..updaters import UpdateManagerChecker
 from .jobs import _job_desktop_id
 from .envelope import (EXIT_ERROR, EXIT_OK, EXIT_USAGE, OperationError,
@@ -174,6 +176,17 @@ def cmd_remove(args: list) -> int:
         if ans.lower() != 'y':
             return EXIT_OK
 
+    config_snapshot = Config.snapshot_app_config(el)
+    desktop_file_path = ((el.desktop_entry.getFileName()
+                          if el.desktop_entry else None)
+                         or el.desktop_file_path
+                         or '')
+    if not desktop_file_path:
+        desktop_file_path = Config.get_app_config(el).get(
+            'desktop_file_path', '') or ''
+    desktop_id = (os.path.basename(desktop_file_path)
+                  if desktop_file_path else '')
+
     removal = appimage_provider.uninstall(el, force_delete=force)
     if not isinstance(removal, dict):
         removal = {}
@@ -217,13 +230,88 @@ def cmd_remove(args: list) -> int:
             print(message, file=sys.stderr)
         return EXIT_ERROR
 
+    manifest = removal_undo.save_removal(
+        desktop_id=desktop_id,
+        file_path=el.file_path,
+        removed=removed,
+        trashed=removal.get('trashed') or [],
+        config_snapshot=config_snapshot,
+        name=el.name,
+        desktop_file_path=desktop_file_path)
+    restorable = manifest is not None
+
     message = f'{el.file_path} was removed successfully'
     if json_output:
         _print_json({
             'schema_version': constants.JSON_SCHEMA_VERSION,
             'result': 'removed',
             'message': message,
+            'restorable': restorable,
             'app': _make_app_json(el),
+        })
+    else:
+        print(message)
+    return EXIT_OK
+
+
+def cmd_undo_remove(args: list) -> int:
+    _reject_unknown_options(args, {'--json'})
+    json_output = '--json' in args
+    positional = _remove_flag_value(args, ['--json'])
+    if not positional:
+        raise UsageError(
+            'missing argument: --undo-remove <name-or-desktop-id>')
+
+    try:
+        outcome = removal_undo.restore_last_removal(positional[0])
+    except removal_undo.UndoRemoveError as e:
+        message = str(e)
+        if json_output:
+            _print_json({
+                'schema_version': constants.JSON_SCHEMA_VERSION,
+                'result': 'error',
+                'message': message,
+                'error': message,
+                'restored_paths': [],
+            })
+        else:
+            print(f'Error: {message}', file=sys.stderr)
+        return EXIT_ERROR
+
+    record = outcome['record']
+    restored_paths = outcome['restored_paths']
+    el = None
+    try:
+        for candidate in appimage_provider.list_installed():
+            if candidate.file_path == record['file_path']:
+                el = candidate
+                break
+    except Exception:
+        logging.exception('Could not reload restored app for the response')
+    if el is None:
+        desktop_path = record.get('desktop_file_path') or ''
+        if not desktop_path and record.get('desktop_id'):
+            desktop_path = os.path.join(
+                constants.user_applications_dir(), record['desktop_id'])
+        app_config = (record.get('config') or {}).get('app') or {}
+        el = AppImageListElement(
+            name=(record.get('name')
+                  or os.path.basename(record['file_path'])),
+            description='', provider='AppImage',
+            installed_status=InstalledStatus.INSTALLED,
+            file_path=record['file_path'],
+            desktop_file_path=desktop_path or None,
+            version=app_config.get('version') or None)
+    app_json = _make_app_json(el)
+
+    message = 'Removed app restored'
+    if json_output:
+        _print_json({
+            'schema_version': constants.JSON_SCHEMA_VERSION,
+            'result': 'restored',
+            'message': message,
+            'restored_paths': restored_paths,
+            'app': app_json,
         })
     else:
         print(message)

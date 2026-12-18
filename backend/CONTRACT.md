@@ -400,6 +400,14 @@ Per-app config entries (including the update source) are deleted when the
 removal reports no errors. **All commands taking a `<target>` use this same
 resolution order.**
 
+Successful removals record the last-removal manifest at
+`$XDG_STATE_HOME/io.github.glasschan.appimage/last-removal.json` (mode 0600)
+only when the removal was non-empty and **every** removed artifact went to
+the Trash. The success JSON gains the additive boolean `restorable`: `true`
+when that manifest was saved, `false` for `--delete`, a trash-to-delete
+fallback, or an empty removal. A failed/partial removal leaves any previous
+manifest untouched; a successful non-restorable removal clears it.
+
 **Partial / error removal results (additive, exit 1).** When some paths
 were removed but another could not (`partial`) or nothing could be removed
 (`error`), `--json` prints a result document carrying the surviving and
@@ -413,9 +421,10 @@ removed paths:
 `surviving_paths` lists every path still present (including error paths),
 `removed_paths` lists what was actually removed, and `error` joins the
 per-path detail (`path: error`). Plain text prints the message to stderr.
-The success shape is unchanged: `{"result": "removed", "message": ...,
-"app": <app>}` (exit 0). `surviving_paths`, `removed_paths` and `app` are
-additive keys within `schema_version` 1.
+The success shape is `{"result": "removed", "message": ...,
+"restorable": true|false, "app": <app>}` (exit 0). `restorable`,
+`surviving_paths`, `removed_paths` and `app` are additive keys within
+`schema_version` 1.
 
 Nothing is ever removed automatically: a stale record is only cleaned up
 when the user asks for it explicitly (`--remove <desktop id> --yes`).
@@ -426,6 +435,46 @@ download-and-replace window without ever writing a document, so a
 document-only guard would let a removal uninstall the file the updater is
 about to replace, and `commit_install` would then resurrect the app after it
 was reported removed.
+
+### `--undo-remove <target> [--json]`
+
+Restores the single most recent fully-trashed removal recorded in the
+last-removal manifest (`$XDG_STATE_HOME/io.github.glasschan.appimage/
+last-removal.json`, mode 0600, atomic write). `<target>` must match the
+manifest's desktop id (with or without `.desktop`) or its AppImage path;
+anything else is refused without touching the Trash or config.
+
+Before moving any file back, every trashed entry is validated: the source
+must be a direct child of `$XDG_DATA_HOME/Trash/files` and a regular file
+or symlink (directories/FIFOs refused), the original path must be absolute
+and outside the Trash, its parent directory must exist, and no destination
+may already exist (existing destinations are refused, never clobbered).
+Each file is moved back without clobbering; the matching `.trashinfo` is
+removed only after its successful move. The app's `app.<md5>` and
+`app.<md5>.update_manager` sections are then restored from the manifest's
+snapshot, preserving all other `apps.ini` sections. The manifest is
+cleared only after full success. If a later step fails, any files already
+restored during that call are rolled back to the Trash on a best-effort
+basis without clobbering and the manifest remains for retry.
+
+Success JSON (exit 0):
+
+```json
+{"schema_version": 1, "result": "restored", "message": "Removed app restored", "restored_paths": ["<path>", ...], "app": <app>}
+```
+
+`restored_paths` lists the original paths moved back from the Trash. Error
+JSON (exit 1; wrong/stale target, missing manifest or trash entry, existing
+destination, or failed restore):
+
+```json
+{"schema_version": 1, "result": "error", "message": "<why>", "error": "<why>", "restored_paths": []}
+```
+
+A missing `<target>` is a usage error (exit 2, with the standard JSON error
+document under `--json`). Plain text prints `Removed app restored` or the
+error to stderr. There is no partial success document: a failed undo
+either rolls restored files back to the Trash or reports the failure.
 
 ### `--list-updates [--json]`
 

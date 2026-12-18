@@ -645,3 +645,135 @@ X-AppImage-Version=1.0
         self.assertEqual(app['icon_safe'], {'svg': False})
         self.assertEqual(app['icon_base'],
                          os.path.join(external_icons, 'tool'))
+
+
+class UndoRemoveCliTests(FakeXDGTestCase):
+    """F26 undo-removal contract: `--undo-remove` restores the last
+    removal from the manifest, including the apps.ini snapshot, and
+    refuses cleanly when the manifest/target is stale or the destination
+    exists."""
+
+    def _install_with_config(self, desktop_name='fakeapp',
+                             app_name='Fake App') -> tuple:
+        appimage, desktop, icon = self.install_fake_app(
+            desktop_name, app_name)
+        el = AppImageListElement(
+            name=app_name, description='', provider='AppImage',
+            installed_status=InstalledStatus.INSTALLED,
+            file_path=appimage, desktop_file_path=desktop)
+        Config.refresh(force=True)
+        Config.set_app_config(el, {
+            'appimage_path': appimage,
+            'desktop_file_path': desktop,
+            'icon_path': icon,
+            'default_exec_arguments': '--no-sandbox %U',
+        })
+        Config.set_app_update_config(
+            el, 'GithubUpdater', {'repo': 'owner/repo'})
+        return appimage, desktop, icon, el
+
+    @property
+    def manifest_path(self) -> str:
+        return os.path.join(self.state_home, 'io.github.glasschan.appimage',
+                            'last-removal.json')
+
+    def test_remove_reports_restorable_and_undo_restores_everything(self):
+        appimage, desktop, icon, el = self._install_with_config()
+        appimage_bytes = Path(appimage).read_bytes()
+        icon_bytes = Path(icon).read_bytes()
+
+        removed = self.run_cli('--remove', 'fakeapp.desktop', '--yes',
+                               '--json')
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        removed_doc = json.loads(removed.stdout)
+        self.assertEqual(removed_doc['result'], 'removed')
+        self.assertIs(removed_doc['restorable'], True)
+        self.assertTrue(os.path.isfile(self.manifest_path))
+        self.assertFalse(os.path.exists(appimage))
+
+        undone = self.run_cli('--undo-remove', 'fakeapp.desktop', '--json')
+        self.assertEqual(undone.returncode, 0, undone.stderr)
+        undone_doc = json.loads(undone.stdout)
+        self.assertEqual(undone_doc['schema_version'], 1)
+        self.assertEqual(undone_doc['result'], 'restored')
+        self.assertTrue(undone_doc['message'])
+        self.assertEqual(set(undone_doc['restored_paths']),
+                         {appimage, desktop, icon})
+        self.assertIn('app', undone_doc)
+        self.assertEqual(undone_doc['app']['path'], appimage)
+
+        self.assertEqual(Path(appimage).read_bytes(), appimage_bytes)
+        self.assertEqual(Path(icon).read_bytes(), icon_bytes)
+        self.assertTrue(os.path.isfile(desktop))
+
+        Config.refresh(force=True)
+        self.assertEqual(Config.get_app_config(el).get('appimage_path'),
+                         appimage)
+        self.assertEqual(Config.get_app_config(el).get('desktop_file_path'),
+                         desktop)
+        self.assertEqual(Config.get_app_update_config(el).get('manager'),
+                         'GithubUpdater')
+
+        listed = json.loads(self.run_cli('--list-installed', '--json').stdout)
+        self.assertEqual(len(listed['installed']), 1)
+        self.assertEqual(listed['installed'][0]['path'], appimage)
+        self.assertEqual(listed['installed'][0]['desktop_id'],
+                         'fakeapp.desktop')
+
+        second = self.run_cli('--undo-remove', 'fakeapp.desktop', '--json')
+        self.assertEqual(second.returncode, 1)
+        second_doc = json.loads(second.stdout)
+        self.assertEqual(second_doc['result'], 'error')
+        self.assertEqual(Path(appimage).read_bytes(), appimage_bytes)
+
+    def test_undo_wrong_target_returns_error_exit_1(self):
+        appimage, desktop, _icon, _el = self._install_with_config()
+        removed = self.run_cli('--remove', 'fakeapp.desktop', '--yes',
+                               '--json')
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+
+        wrong = self.run_cli('--undo-remove', 'ghost.desktop', '--json')
+
+        self.assertEqual(wrong.returncode, 1)
+        payload = json.loads(wrong.stdout)
+        self.assertEqual(payload['result'], 'error')
+        self.assertFalse(os.path.exists(appimage))
+        self.assertFalse(os.path.exists(desktop))
+
+    def test_undo_refuses_existing_destination_without_clobbering(self):
+        appimage, _desktop, _icon, _el = self._install_with_config()
+        removed = self.run_cli('--remove', 'fakeapp.desktop', '--yes',
+                               '--json')
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        sentinel = b'sentinel-do-not-clobber'
+        Path(appimage).write_bytes(sentinel)
+
+        undone = self.run_cli('--undo-remove', 'fakeapp.desktop', '--json')
+
+        self.assertEqual(undone.returncode, 1)
+        payload = json.loads(undone.stdout)
+        self.assertEqual(payload['result'], 'error')
+        self.assertEqual(Path(appimage).read_bytes(), sentinel)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.trash_files, os.path.basename(appimage))))
+
+    def test_remove_with_delete_reports_restorable_false(self):
+        appimage, _desktop, _icon, _el = self._install_with_config()
+
+        removed = self.run_cli('--remove', 'fakeapp', '--yes', '--delete',
+                               '--json')
+
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        payload = json.loads(removed.stdout)
+        self.assertEqual(payload['result'], 'removed')
+        self.assertIs(payload['restorable'], False)
+        self.assertFalse(os.path.exists(appimage))
+
+    def test_undo_remove_missing_argument_is_usage_error(self):
+        bare = self.run_cli('--undo-remove')
+        self.assertEqual(bare.returncode, 2)
+
+        result = self.run_cli('--undo-remove', '--json')
+        self.assertEqual(result.returncode, 2)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload['result'], 'error')

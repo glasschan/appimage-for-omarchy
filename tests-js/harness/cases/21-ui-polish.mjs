@@ -133,4 +133,31 @@ export function run() {
   // F26: removal confirms what happened to the files.
   check("F26 removed copy names Trash",
     S.removedToTrash.includes("Trash"), S.removedToTrash)
+
+  // F26: undo copy and action-response parsing.
+  check("F26 undo copy is exact",
+    S.undo === "Undo" && S.removedUndoDone === "Removed app restored",
+    JSON.stringify({ undo: S.undo, removedUndoDone: S.removedUndoDone }))
+  check("F26 undo copy is non-empty",
+    typeof S.undo === "string" && S.undo.length > 0
+    && typeof S.removedUndoDone === "string" && S.removedUndoDone.length > 0)
+  const removedRestorable = Model.parseActionJson(
+    '{"schema_version":1,"result":"removed","restorable":true,"app":null}')
+  check("F26 parseActionJson exposes restorable true",
+    removedRestorable.ok === true
+    && removedRestorable.result === "removed"
+    && removedRestorable.restorable === true,
+    JSON.stringify(removedRestorable))
+  const removedPlain = Model.parseActionJson(
+    '{"schema_version":1,"result":"removed","app":null}')
+  check("F26 parseActionJson defaults restorable false",
+    removedPlain.ok === true
+    && removedPlain.result === "removed"
+    && removedPlain.restorable === false,
+    JSON.stringify(removedPlain))
+  const restored = Model.parseActionJson(
+    '{"schema_version":1,"result":"restored","restored_paths":["/x/a.appimage"]}')
+  check("F26 parseActionJson accepts restored result",
+    restored.ok === true && restored.result === "restored",
+    JSON.stringify(restored))
 }

@@ -146,6 +146,7 @@ Panel {
   property string lastError: ""
   property string statusText: ""
   property bool statusSticky: false
+  property string undoRemoveId: ""
   property var unsubscribe: null
   property var pendingIds: []
 
@@ -683,7 +684,13 @@ Panel {
         if (action.result === "removed") {
           Model.removeById(item.id)
           Model.clearError()
-          Model.setStatus(strings.removedToTrash)
+          if (action.restorable === true) {
+            root.undoRemoveId = item.id
+            Model.setStatus(strings.removedToTrash, true)
+          } else {
+            root.undoRemoveId = ""
+            Model.setStatus(strings.removedToTrash)
+          }
         } else {
           reportFailure(result, "remove", item)
         }
@@ -691,6 +698,27 @@ Panel {
         reportFailure(result, "remove", item)
       }
       refresh()
+    })
+  }
+
+  function undoRemove() {
+    if (root.undoRemoveId === "") return
+    if (Model.snapshot().busy.remove) return
+    var id = root.undoRemoveId
+    Model.setBusy("remove", true)
+    callBackend(["--undo-remove", id, "--json"], null, function(result) {
+      Model.setBusy("remove", false)
+      if (result.ok) {
+        var action = Model.parseActionJson(result.stdout)
+        if (action.result === "restored") {
+          root.undoRemoveId = ""
+          Model.clearError()
+          Model.setStatus(strings.removedUndoDone)
+          refresh()
+          return
+        }
+      }
+      reportFailure(result, "undo-remove")
     })
   }
 
@@ -863,6 +891,7 @@ Panel {
   // later.
   function dismissNotices() {
     statusTimer.stop()
+    root.undoRemoveId = ""
     var snap = Model.snapshot()
     if (snap.status === "" && snap.lastError === "") return
     Model.clearStatus()
@@ -1183,6 +1212,23 @@ Panel {
                 wrapMode: Text.WordWrap
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.width - dismissButton.width - Style.spacing.sm
+                  - (undoButton.visible ? undoButton.width + Style.spacing.sm : 0)
+              }
+
+              Button {
+                id: undoButton
+                visible: root.undoRemoveId !== "" && root.lastError === ""
+                  && root.statusText === root.strings.removedToTrash
+                text: root.strings.undo
+                focusable: true
+                anchors.verticalCenter: parent.verticalCenter
+                foreground: root.foreground
+                accent: Color.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                implicitHeight: root.controlHeight
+                Accessible.name: root.strings.undo
+                onClicked: root.undoRemove()
               }
 
               Button {
@@ -1197,6 +1243,7 @@ Panel {
                 implicitHeight: root.controlHeight
                 Accessible.name: root.strings.dismiss
                 onClicked: {
+                  root.undoRemoveId = ""
                   Model.clearError()
                   Model.clearStatus()
                 }
