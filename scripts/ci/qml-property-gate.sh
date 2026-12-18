@@ -122,9 +122,9 @@ TEXTFIELD_MEMBERS = ITEM_MEMBERS | {
     'onActiveFocusChanged', 'onHoveredChanged', 'onCursorPositionChanged',
     'onSelectionChanged', 'onPressed', 'onReleased', 'onVisibleChanged',
     'onEnabledChanged', 'onWidthChanged', 'onHeightChanged',
-    # Native TextInput/TextField editing methods used by SafeTextField's
-    # context menu (copy/cut/paste/selection).
-    'copy', 'cut', 'paste', 'select', 'selectAll', 'deselect',
+    # Inherited TextInput methods SafeTextField's context menu calls. No
+    # native cut/paste: those must stay on its bounded programmatic path.
+    'copy', 'selectAll',
 }
 
 # Members the shell's BorderSurface inherits on top of the Item basics —

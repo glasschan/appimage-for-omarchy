@@ -48,15 +48,21 @@ Item {
     return panel.modelApi.staticUrlWarning()
   }
 
+  // A non-empty static warning is cautionary: it stays until corrected or
+  // dismissed. Every path that re-derives sourceWarning publishes through
+  // here so prefill cannot downgrade it to a 5 s transient notice.
+  function publishStickyWarning() {
+    if (panel.sourceWarning === "") return false
+    panel.sourceError = ""
+    panel.modelApi.setStatus(panel.sourceWarning, true)
+    return true
+  }
+
   function refreshStaticWarning(url) {
     var oldWarning = panel.sourceWarning
     var warning = staticWarningFor(panel.sourceEditManager, url)
     panel.sourceWarning = warning
-    if (warning !== "") {
-      panel.sourceError = ""
-      panel.modelApi.setStatus(warning, true)
-      return
-    }
+    if (publishStickyWarning()) return
     if (oldWarning !== "" && panel.modelApi.state.statusSticky === true) {
       panel.modelApi.clearStatus()
     } else {
@@ -200,7 +206,7 @@ Item {
       panel.modelApi.clearStatus()
     }
     if (panel.sourceWarning !== "" && panel.sourceEditId !== "") {
-      panel.modelApi.setTransientStatus(panel.sourceWarning)
+      publishStickyWarning()
     }
     panel.tryConsumePendingDrop()
   }
@@ -264,11 +270,12 @@ Item {
     if (panel.sourceEditManager === "StaticFileUpdater") {
       panel.sourceWarning = staticWarningFor(panel.sourceEditManager,
         panel.sourceEditValues["url"] || "")
-      if (panel.sourceWarning !== "") {
-        panel.modelApi.setTransientStatus(panel.sourceWarning)
-      }
+      publishStickyWarning()
     } else {
       panel.sourceWarning = ""
+      if (panel.modelApi.state.statusSticky === true) {
+        panel.modelApi.clearStatus()
+      }
     }
     // Key writes carry no change signal, so republish the filled map as one
     // replacement to make every binding re-read.
