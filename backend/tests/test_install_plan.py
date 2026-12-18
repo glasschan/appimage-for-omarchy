@@ -31,6 +31,10 @@ from omarchy_appimage.provider import (AppImageListElement, AppImageProvider,
 
 PNG = b'\x89PNG\r\n\x1a\n' + b'icon-payload'
 
+# update-desktop-database (desktop-file-utils 0.29+) writes these caches
+# into the applications directory next to the installed .desktop files.
+DESKTOP_DATABASE_CACHES = {'mimeinfo.cache', 'intent.cache'}
+
 DESKTOP = '''[Desktop Entry]
 Name=Demo App
 Exec=demo --flag %F
@@ -339,7 +343,7 @@ class EntryPointLaunchTests(InstallPlanTestCase):
             os.path.join(self.managed_dir, '.icons'))),
             ['demo_app.png'])
         self.assertEqual([n for n in sorted(os.listdir(self.applications_dir))
-                          if n != 'mimeinfo.cache'],
+                          if n not in DESKTOP_DATABASE_CACHES],
                          ['demo_app.desktop'])
 
     def test_remove_deletes_everything_the_integrate_created(self):
@@ -360,7 +364,7 @@ class EntryPointLaunchTests(InstallPlanTestCase):
         self.assertEqual(os.listdir(
             os.path.join(self.managed_dir, '.icons')), [])
         self.assertEqual([n for n in os.listdir(self.applications_dir)
-                          if n != 'mimeinfo.cache'], [])
+                          if n not in DESKTOP_DATABASE_CACHES], [])
         self.assertEqual(Config.get_app_config(listed[0]), {})
 
 
