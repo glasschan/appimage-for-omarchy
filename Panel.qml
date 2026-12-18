@@ -692,9 +692,11 @@ Panel {
             Model.setStatus(strings.removedToTrash)
           }
         } else {
+          root.undoRemoveId = ""
           reportFailure(result, "remove", item)
         }
       } else {
+        root.undoRemoveId = ""
         reportFailure(result, "remove", item)
       }
       refresh()
@@ -1188,7 +1190,7 @@ Panel {
           BorderSurface {
             id: noticeBanner
             width: parent.width
-            visible: root.lastError !== "" || root.statusText !== ""
+            visible: root.lastError !== "" || root.statusText !== "" || root.undoRemoveId !== ""
             implicitHeight: visible ? noticeRow.implicitHeight + Style.spacing.sm * 2 : 0
             color: Util.alpha(root.lastError !== "" ? root.urgent : Color.accent, 0.10)
             borderSpec: Border.flat(Util.alpha(root.lastError !== "" ? root.urgent : Color.accent, 0.55), Math.max(1, Style.normalBorderWidth))
@@ -1204,7 +1206,11 @@ Panel {
               spacing: Style.spacing.sm
 
               Text {
-                text: root.lastError !== "" ? root.lastError : root.statusText
+                text: root.lastError !== ""
+                  ? root.lastError
+                  : (root.statusText !== ""
+                    ? root.statusText
+                    : (root.undoRemoveId !== "" ? root.strings.removedToTrash : ""))
                 textFormat: Text.PlainText
                 color: root.lastError !== "" ? root.urgent : Color.accent
                 font.family: root.fontFamily
@@ -1218,7 +1224,6 @@ Panel {
               Button {
                 id: undoButton
                 visible: root.undoRemoveId !== "" && root.lastError === ""
-                  && root.statusText === root.strings.removedToTrash
                 text: root.strings.undo
                 focusable: true
                 anchors.verticalCenter: parent.verticalCenter
