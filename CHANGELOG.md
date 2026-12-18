@@ -2,7 +2,7 @@
 
 Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
- for each tag.
+for each tag.
 
 ### 0.14.0
 
