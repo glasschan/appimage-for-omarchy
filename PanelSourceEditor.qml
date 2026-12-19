@@ -39,8 +39,9 @@ Item {
     return false
   }
 
-  function staticWarningFor(managerName, url) {
+  function staticWarningFor(managerName, url, optedIn) {
     if (managerName !== "StaticFileUpdater") return ""
+    if (optedIn === true) return ""
     var text = String(url || "").trim()
     if (text === "") return ""
     var path = text.split("#")[0].split("?")[0]
@@ -60,7 +61,8 @@ Item {
 
   function refreshStaticWarning(url) {
     var oldWarning = panel.sourceWarning
-    var warning = staticWarningFor(panel.sourceEditManager, url)
+    var warning = staticWarningFor(panel.sourceEditManager, url,
+      panel.sourceEditValues["allow_unverified"] === "true")
     panel.sourceWarning = warning
     if (publishStickyWarning()) return
     if (oldWarning !== "" && panel.modelApi.state.statusSticky === true) {
@@ -269,7 +271,8 @@ Item {
     }
     if (panel.sourceEditManager === "StaticFileUpdater") {
       panel.sourceWarning = staticWarningFor(panel.sourceEditManager,
-        panel.sourceEditValues["url"] || "")
+        panel.sourceEditValues["url"] || "",
+        panel.sourceEditValues["allow_unverified"] === "true")
       publishStickyWarning()
     } else {
       panel.sourceWarning = ""
@@ -323,7 +326,7 @@ Item {
     // same skipped-leave reason as closeSourceEditor.
     panel.textFieldFocusCount = 0
     panel.sourceEditValues = values
-    panel.sourceWarning = staticWarningFor(panel.sourceEditManager, "")
+    panel.sourceWarning = staticWarningFor(panel.sourceEditManager, "", false)
   }
 
   // User picked a manager from the dropdown: this is an explicit source
@@ -338,7 +341,7 @@ Item {
     rebuildSourceEditValues()
     if (value === "StaticFileUpdater") {
       // No URL yet; the warning appears once a non-.zsync URL is entered.
-      panel.sourceWarning = staticWarningFor(value, "")
+      panel.sourceWarning = staticWarningFor(value, "", false)
     }
   }
 
@@ -350,8 +353,9 @@ Item {
     panel.sourceEditValues[key] = value
     userEditedKeys[key] = true
     panel.sourceError = ""
-    if (panel.sourceEditManager === "StaticFileUpdater" && key === "url") {
-      refreshStaticWarning(value)
+    if (panel.sourceEditManager === "StaticFileUpdater"
+        && (key === "url" || key === "allow_unverified")) {
+      refreshStaticWarning(panel.sourceEditValues["url"] || "")
     }
   }
 
@@ -388,15 +392,16 @@ Item {
     if (panel.sourcePrefillFailed) return
     var editId = panel.sourceEditId
     var manager = panel.sourceEditManager
+    var warning = ""
     if (manager === "StaticFileUpdater") {
       var url = String(panel.sourceEditValues["url"] || "").trim()
-      var warning = staticWarningFor(manager, url)
+      warning = staticWarningFor(manager, url,
+        panel.sourceEditValues["allow_unverified"] === "true")
       if (warning !== "") {
-        // A plain static URL is check-only: refuse the misleading save so the
-        // user learns it cannot verify or install updates.
+        // A plain static URL without the opt-in is check-only; save anyway
+        // and keep the cautionary status visible.
         panel.sourceWarning = warning
-        panel.sourceError = ""
-        return
+        publishStickyWarning()
       }
     }
     var args = ["--set-update-source", editId, "--manager",
@@ -421,6 +426,10 @@ Item {
       if (result.ok) {
         panel.sourceError = ""
         panel.modelApi.setStatus(panel.strings.sourceSaved)
+        if (warning !== "") {
+          // the saved transient must not bury the check-only caution
+          panel.modelApi.setStatus(warning, true)
+        }
         panel.modelApi.clearError()
         if (panel.sourceEditId === editId) closeSourceEditor()
       } else {

@@ -136,7 +136,7 @@ def download_zsync(zsync_url: str, dest_dir: str, policy: str,
 
 def download_plain(url: str, dest_dir: str, policy: str,
                    expected_size: int = None, is_appimage=None,
-                   byte_cb=None) -> str:
+                   byte_cb=None, progress_cb=None) -> str:
     """Fetch `url` verbatim. POLICY_STRICT refuses outright (a plain URL
     carries no digest), so only a pasted-URL integrate reaches the
     reduced-assurance checks. `byte_cb(done, total)` reports transfer
@@ -147,7 +147,8 @@ def download_plain(url: str, dest_dir: str, policy: str,
             'a plain URL provides no cryptographic digest; refusing to '
             'install an unverified artifact')
     dest = os.path.join(dest_dir, 'download.appimage')
-    net.download_to_file(url, dest, byte_cb=byte_cb)
+    net.download_to_file(url, dest, progress_cb=progress_cb,
+                         byte_cb=byte_cb)
     verify_reduced_assurance(dest, expected_size, is_appimage)
     return dest
 
@@ -300,6 +301,11 @@ class UpdateManager():
             'installable': self.installable(),
         }
 
+    def allow_opted_in(self) -> bool:
+        """True for a source the user explicitly opted in to
+        reduced-assurance installs (per-manager override)."""
+        return False
+
     def fetch(self, dest_dir: str, policy: str, progress_cb=None,
               is_appimage=None) -> str:
         """Download the artifact under `policy`.
@@ -310,7 +316,7 @@ class UpdateManager():
         check_policy(policy)
         if self.verification_method() in DIGEST_METHODS:
             return self.download(dest_dir, progress_cb)
-        if policy == POLICY_STRICT:
+        if policy == POLICY_STRICT and not self.allow_opted_in():
             raise UpdateError(f'{self.label}: this source exposes no usable '
                               'digest; refusing to install an unverified '
                               'artifact')
@@ -390,9 +396,21 @@ class StaticFileUpdater(UpdateManager):
     label = 'Static URL'
     name = 'StaticFileUpdater'
     handles_embedded = 'zsync|'
+    OPT_KEY = 'allow_unverified'
 
     def config_template(self) -> dict:
         return {'url': ''}
+
+    def allow_unverified(self) -> bool:
+        """True only for a user-configured plain static source opted in to
+        reduced-assurance installs. Never true for an embedded source."""
+        if self.get_embedded_url():
+            return False
+        return config_bool(self.get_config(), self.OPT_KEY, False)
+
+    def allow_opted_in(self) -> bool:
+        url = self.get_config().get('url') or ''
+        return self.allow_unverified() and not url.endswith('.zsync')
 
     def validate_config(self, config: dict):
         # https-only (marketplace review). The test seam
@@ -409,6 +427,8 @@ class StaticFileUpdater(UpdateManager):
         # UI can explain it is check-only rather than verified. A control
         # file without a SHA-1 line is a fact about this source, not a
         # guess: report size-only so installable goes false.
+        if self.allow_opted_in():
+            return 'size'
         if getattr(self, '_zsync_sha1', None) is False:
             return 'size'
         if self.get_embedded_url() or \
@@ -416,13 +436,21 @@ class StaticFileUpdater(UpdateManager):
             return 'zsync-sha1'
         return 'none'
 
+    def installable(self):
+        if not self.checked:
+            return None
+        if self.allow_opted_in():
+            return True
+        return super().installable()
+
     def fetch_unverified(self, dest_dir: str, progress_cb=None,
                          is_appimage=None) -> str:
         url = self.get_embedded_url() or (self.get_config().get('url') or '')
         if not url:
             raise UpdateError('Missing download URL')
         return download_plain(url, dest_dir, POLICY_REDUCED,
-                              self.download_size or None, is_appimage)
+                              self.download_size or None, is_appimage,
+                              progress_cb=progress_cb)
 
     def get_embedded_url(self) -> str:
         if not self.embedded:

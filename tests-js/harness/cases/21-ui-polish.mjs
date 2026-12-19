@@ -31,6 +31,7 @@ export function run() {
     typeof S.staticUrlWarning === "string"
     && S.staticUrlWarning.includes(".zsync")
     && S.staticUrlWarning.includes("GitHub")
+    && S.staticUrlWarning.includes("Allow unverified updates")
     && !S.staticUrlWarning.includes("StaticFileUpdater"),
     S.staticUrlWarning)
   check("F16 staticUrlWarning helper returns the copy",
