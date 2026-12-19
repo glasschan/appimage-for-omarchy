@@ -11,6 +11,8 @@ import struct
 
 APPIMAGE_TYPE1_MAGIC = b'\x41\x49\x01'  # 0x414901
 APPIMAGE_TYPE2_MAGIC = b'\x41\x49\x02'  # 0x414902
+DWARFS_MAGIC = b'DWARFS'
+SUPPORTED_DWARFS_MAJORS = (1, 2)
 
 
 def read_header(path: str, length: int = 64) -> bytes:
@@ -25,7 +27,8 @@ def get_appimage_type(path: str) -> str:
     The AI\\x01 / AI\\x02 magic bytes are optional in the AppImageSpec and
     many modern builds omit them; when they don't match, a magicless
     type-2 image is still detected by verifying that an ELF file has a
-    squashfs image (hsqs / sqsh) at the section-header-table offset.
+    squashfs image (hsqs / sqsh) or a DwarFS payload (DWARFS magic with a
+    supported major version) at the section-header-table offset.
     Type 1 (ISO-based, rare) stays magic-only."""
     magic = read_header(path, 11)[8:11]
     if magic == APPIMAGE_TYPE1_MAGIC:
@@ -35,17 +38,50 @@ def get_appimage_type(path: str) -> str:
 
     # Magicless type-2 fallback: the runtime payload sits right after the
     # ELF section header table. Ordinary ELF binaries have something else
-    # there and fail the squashfs check.
+    # there and fail the squashfs / DwarFS check.
     try:
         if read_header(path, 4) == b'\x7fELF':
-            offset = get_squashfs_offset(path)
-            with open(path, 'rb') as f:
-                f.seek(offset)
-                if f.read(4) in (b'hsqs', b'sqsh'):
-                    return '2'
+            payload = _read_payload_prefix(path, 8)
+            if payload[:4] in (b'hsqs', b'sqsh'):
+                return '2'
+            if (len(payload) == 8
+                    and payload.startswith(DWARFS_MAGIC)
+                    and payload[6] in SUPPORTED_DWARFS_MAJORS):
+                return '2'
     except (OSError, ValueError, struct.error):
         pass
     return '0'
+
+
+def _read_payload_prefix(path: str, length: int) -> bytes:
+    """Return up to `length` bytes of the AppImage payload at
+    get_squashfs_offset(path), or b'' when the file is not an ELF, has no
+    usable offset, or cannot be read."""
+    try:
+        offset = get_squashfs_offset(path)
+        if offset <= 0:
+            return b''
+        with open(path, 'rb') as f:
+            f.seek(offset)
+            return f.read(length)
+    except (OSError, ValueError, struct.error, IndexError):
+        return b''
+
+
+def read_dwarfs_header(path: str):
+    """Return (major, minor) when the ELF payload starts with the 8-byte
+    DwarFS header (DWARFS magic + major + minor), else None."""
+    payload = _read_payload_prefix(path, 8)
+    if len(payload) != 8 or not payload.startswith(DWARFS_MAGIC):
+        return None
+    return payload[6], payload[7]
+
+
+def has_dwarfs_payload(path: str) -> bool:
+    """Return True when the ELF payload has a DwarFS header with a
+    supported major version."""
+    header = read_dwarfs_header(path)
+    return header is not None and header[0] in SUPPORTED_DWARFS_MAJORS
 
 
 def get_squashfs_offset(path: str) -> int:

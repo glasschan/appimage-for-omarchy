@@ -13,19 +13,26 @@ import shlex
 import shutil
 import stat
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
 from cli_support import InProcessCliMixin
-from helpers import (FakeXDGTestCase, FixtureHTTPServer, download_fixture)
+from helpers import (FakeXDGTestCase, FixtureHTTPServer, download_fixture,
+                     make_minimal_elf)
 
-from omarchy_appimage import constants, launch, net, utils
+from omarchy_appimage import (constants, extractor, launch, net, updaters,
+                              utils)
 from omarchy_appimage import settings as appimage_settings
+from omarchy_appimage import provider_update
 from omarchy_appimage.commands import checks
 from omarchy_appimage.commands.checks import cmd_fetch_updates, cmd_list_updates
-from omarchy_appimage.commands.envelope import appimage_provider
+from omarchy_appimage.commands.envelope import (OperationError,
+                                                appimage_provider)
 from omarchy_appimage.commands.update import cmd_update
 from omarchy_appimage.ini_config import Config
+from omarchy_appimage.provider_types import (AppImageUpdateLogic,
+                                             InternalError)
 
 
 class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
@@ -222,6 +229,372 @@ class InProcessUpdateCliTests(InProcessCliMixin, FakeXDGTestCase):
                 cmd_update, ['fakeapp', '--yes', '--json', '--force'])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['result'], 'up-to-date')
+
+    def _write_dwarfs_appimage(self, name='new.appimage',
+                               extra=b'payload', major=2, minor=5,
+                               ai_magic=True) -> tuple:
+        header = bytearray(make_minimal_elf(e_shoff=0x40, e_shentsize=64,
+                                            e_shnum=1))
+        if not ai_magic:
+            header[8:11] = b'\x00\x00\x00'
+        body = (bytes(header) + bytes(64)
+                + b'DWARFS' + bytes((major, minor)) + extra)
+        path = os.path.join(self.sandbox, name)
+        Path(path).write_bytes(body)
+        return path, body
+
+    def _rollback_leftovers(self) -> list:
+        leftovers = []
+        for root, _dirs, files in os.walk(self.sandbox):
+            leftovers.extend(
+                os.path.join(root, filename) for filename in files
+                if filename.startswith('.gearlever-rollback-'))
+        return leftovers
+
+    def test_update_dwarfs_replaces_payload_and_records_release_version(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        new_path, new_body = self._write_dwarfs_appimage(extra=b'X' * 4096)
+        el = appimage_provider.list_installed()[0]
+        Config.set_app_update_config(
+            el, 'StaticFileUpdater',
+            {'url': 'https://example.invalid/f.zsync'})
+
+        def fake_fetch(mgr_self, dest_dir, policy, progress_cb=None,
+                       is_appimage=None):
+            mgr_self.available_version = 'v2.1.0'
+            return new_path
+
+        with mock.patch.object(updaters.StaticFileUpdater, 'fetch',
+                               fake_fetch), \
+                mock.patch.object(updaters.StaticFileUpdater,
+                                  'is_update_available', return_value=True):
+            out, err, code = self.run_cmd(
+                cmd_update, ['fakeapp', '--yes', '--json'])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload['result'], 'updated')
+        self.assertEqual(payload['downloaded_bytes'], len(new_body))
+        self.assertEqual(payload['app']['current_version'], 'v2.1.0')
+        self.assertEqual(Path(appimage).read_bytes(), new_body)
+        self.assertEqual(stat.S_IMODE(os.stat(appimage).st_mode), 0o755)
+        self.assertIn('X-AppImage-Version=v2.1.0',
+                      Path(desktop).read_text())
+
+    def test_update_dwarfs_without_version_preserves_desktop_verbatim(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        original_desktop = '# user comment\n' + Path(desktop).read_text()
+        Path(desktop).write_text(original_desktop)
+        new_path, new_body = self._write_dwarfs_appimage(extra=b'Y' * 2048)
+        el = appimage_provider.list_installed()[0]
+        Config.set_app_update_config(
+            el, 'StaticFileUpdater',
+            {'url': 'https://example.invalid/f.zsync'})
+
+        with mock.patch.object(updaters.StaticFileUpdater, 'fetch',
+                               return_value=new_path), \
+                mock.patch.object(updaters.StaticFileUpdater,
+                                  'is_update_available', return_value=True):
+            out, err, code = self.run_cmd(
+                cmd_update, ['fakeapp', '--yes', '--json'])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload['result'], 'updated')
+        self.assertEqual(payload['downloaded_bytes'], len(new_body))
+        self.assertEqual(Path(appimage).read_bytes(), new_body)
+        self.assertEqual(Path(desktop).read_text(), original_desktop)
+
+    def test_update_dwarfs_refuses_keep_both_without_overwriting(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        old_body = Path(appimage).read_bytes()
+        old_desktop = Path(desktop).read_text()
+        new_path, _new_body = self._write_dwarfs_appimage(extra=b'Z' * 1024)
+        el = appimage_provider.list_installed()[0]
+        Config.set_app_update_config(
+            el, 'StaticFileUpdater',
+            {'url': 'https://example.invalid/f.zsync'})
+
+        with mock.patch.object(updaters.StaticFileUpdater, 'fetch',
+                               return_value=new_path), \
+                mock.patch.object(updaters.StaticFileUpdater,
+                                  'is_update_available', return_value=True):
+            out, err, code = self.run_cmd(
+                cmd_update,
+                ['fakeapp', '--yes', '--json', '--keep-both'])
+        self.assertEqual(code, 1)
+        self.assertIn('--keep-both', err)
+        self.assertIn('DwarFS', err)
+        self.assertIn('metadata', err)
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+        self.assertEqual(Path(desktop).read_text(), old_desktop)
+
+    def test_update_dwarfs_failed_before_replace_leaves_desktop_untouched(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        old_body = Path(appimage).read_bytes()
+        old_desktop = Path(desktop).read_text()
+        new_path, _new_body = self._write_dwarfs_appimage(extra=b'W' * 1024)
+        el = appimage_provider.list_installed()[0]
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v9.9.9'
+
+        def abort_replace():
+            raise OperationError('process survived SIGKILL')
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path):
+            with self.assertRaises(OperationError):
+                appimage_provider.update_from_url(
+                    manager, el, before_replace=abort_replace)
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+        self.assertEqual(Path(desktop).read_text(), old_desktop)
+
+    def test_update_dwarfs_missing_desktop_refuses_without_replacing(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        el = appimage_provider.list_installed()[0]
+        old_body = Path(appimage).read_bytes()
+        new_path, _new_body = self._write_dwarfs_appimage(extra=b'Q' * 512)
+        os.unlink(desktop)
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v2.0.0'
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path):
+            with self.assertRaises(InternalError):
+                appimage_provider.update_from_url(manager, el)
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+
+    def test_update_dwarfs_sets_replace_update_logic(self):
+        appimage, _desktop, _icon = self.install_fake_app()
+        new_path, new_body = self._write_dwarfs_appimage(extra=b'R' * 256)
+        el = appimage_provider.list_installed()[0]
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v3.0.0'
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path):
+            updated = appimage_provider.update_from_url(manager, el)
+
+        self.assertEqual(updated.update_logic, AppImageUpdateLogic.REPLACE)
+        self.assertIsNone(updated.updating_from)
+        self.assertEqual(updated.size, len(new_body))
+        self.assertEqual(updated.version, 'v3.0.0')
+
+    def test_update_non_dwarfs_corrupt_squashfs_still_fails_closed(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        old_body = Path(appimage).read_bytes()
+        old_desktop = Path(desktop).read_text()
+        header = make_minimal_elf(e_shoff=0x40, e_shentsize=64, e_shnum=1)
+        bad_squashfs = os.path.join(self.sandbox, 'bad.appimage')
+        Path(bad_squashfs).write_bytes(
+            header + bytes(64) + b'hsqs' + bytes(16))
+        el = appimage_provider.list_installed()[0]
+        Config.set_app_update_config(
+            el, 'StaticFileUpdater',
+            {'url': 'https://example.invalid/f.zsync'})
+
+        with mock.patch.object(updaters.StaticFileUpdater, 'fetch',
+                               return_value=bad_squashfs), \
+                mock.patch.object(updaters.StaticFileUpdater,
+                                  'is_update_available', return_value=True):
+            with self.assertRaises(extractor.SquashfsError):
+                self.run_cmd(cmd_update, ['fakeapp', '--yes', '--json'])
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+        self.assertEqual(Path(desktop).read_text(), old_desktop)
+
+    def test_update_magicless_dwarfs_payload_works(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        new_path, new_body = self._write_dwarfs_appimage(
+            extra=b'M' * 768, ai_magic=False)
+        el = appimage_provider.list_installed()[0]
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v2.2.0'
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path):
+            updated = appimage_provider.update_from_url(manager, el)
+
+        self.assertEqual(Path(appimage).read_bytes(), new_body)
+        self.assertEqual(updated.version, 'v2.2.0')
+        self.assertIn('X-AppImage-Version=v2.2.0',
+                      Path(desktop).read_text())
+
+    def test_update_dwarfs_unsupported_major_raises_before_writing(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        old_body = Path(appimage).read_bytes()
+        old_desktop = Path(desktop).read_text()
+        new_path, _new_body = self._write_dwarfs_appimage(
+            extra=b'U' * 512, major=3, minor=0)
+        el = appimage_provider.list_installed()[0]
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v9.0.0'
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path):
+            with self.assertRaises(InternalError) as caught:
+                appimage_provider.update_from_url(manager, el)
+
+        message = str(caught.exception)
+        self.assertIn('DwarFS format version 3.0', message)
+        self.assertIn('not supported', message)
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+        self.assertEqual(Path(desktop).read_text(), old_desktop)
+
+    def test_update_dwarfs_updates_apps_ini_version_preserving_record(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        el = appimage_provider.list_installed()[0]
+        Config.set_app_config(el, {
+            'name': 'Fake App',
+            'appimage_path': appimage,
+            'desktop_file_path': desktop,
+            'version': '1.0',
+            'custom_key': 'keep-me',
+        })
+        new_path, new_body = self._write_dwarfs_appimage(extra=b'C' * 512)
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v4.0.0'
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path):
+            appimage_provider.update_from_url(manager, el)
+
+        record = Config.get_app_config(el)
+        self.assertEqual(record['version'], 'v4.0.0')
+        self.assertEqual(record['name'], 'Fake App')
+        self.assertEqual(record['custom_key'], 'keep-me')
+        self.assertEqual(record['desktop_file_path'], desktop)
+        self.assertEqual(record['appimage_path'], appimage)
+        self.assertEqual(Path(appimage).read_bytes(), new_body)
+
+    def test_update_dwarfs_desktop_write_failure_rolls_back(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        old_body = Path(appimage).read_bytes()
+        old_desktop = Path(desktop).read_text()
+        el = appimage_provider.list_installed()[0]
+        original_desktop_entry = el.desktop_entry
+        Config.set_app_config(el, {
+            'name': 'Fake App',
+            'desktop_file_path': desktop,
+            'version': '1.0',
+        })
+        original_record = Config.get_app_config(el)
+        old_attrs = (el.version, el.name, el.size, el.update_logic,
+                     el.updating_from, el.trusted)
+        new_path, _new_body = self._write_dwarfs_appimage(extra=b'D' * 512)
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v5.0.0'
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path), \
+                mock.patch.object(provider_update.DesktopEntry,
+                                  'write_file',
+                                  side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                appimage_provider.update_from_url(manager, el)
+
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+        self.assertEqual(Path(desktop).read_text(), old_desktop)
+        self.assertEqual(Config.get_app_config(el), original_record)
+        self.assertIs(el.desktop_entry, original_desktop_entry)
+        self.assertEqual((el.version, el.name, el.size, el.update_logic,
+                          el.updating_from, el.trusted), old_attrs)
+        self.assertEqual(self._rollback_leftovers(), [])
+
+    def test_update_dwarfs_config_failure_rolls_back(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        old_body = Path(appimage).read_bytes()
+        old_desktop = Path(desktop).read_text()
+        el = appimage_provider.list_installed()[0]
+        original_desktop_entry = el.desktop_entry
+        Config.set_app_config(el, {
+            'name': 'Fake App',
+            'desktop_file_path': desktop,
+            'version': '1.0',
+            'custom_key': 'keep-me',
+        })
+        original_record = Config.get_app_config(el)
+        old_attrs = (el.version, el.name, el.size, el.update_logic,
+                     el.updating_from, el.trusted)
+        new_path, _new_body = self._write_dwarfs_appimage(extra=b'E' * 512)
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v6.0.0'
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path), \
+                mock.patch.object(Config, 'set_app_config',
+                                  side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                appimage_provider.update_from_url(manager, el)
+
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+        self.assertEqual(Path(desktop).read_text(), old_desktop)
+        self.assertEqual(Config.get_app_config(el), original_record)
+        self.assertIs(el.desktop_entry, original_desktop_entry)
+        self.assertEqual((el.version, el.name, el.size, el.update_logic,
+                          el.updating_from, el.trusted), old_attrs)
+        self.assertEqual(self._rollback_leftovers(), [])
+
+    def test_update_dwarfs_desktop_backup_failure_discards_appimage_backup(
+            self):
+        appimage, desktop, _icon = self.install_fake_app()
+        old_body = Path(appimage).read_bytes()
+        old_desktop = Path(desktop).read_text()
+        new_path, _new_body = self._write_dwarfs_appimage(extra=b'F' * 512)
+        el = appimage_provider.list_installed()[0]
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v8.0.0'
+        real_backup = provider_update._backup_artifact
+
+        def fail_on_desktop(path):
+            if path == desktop:
+                raise OSError('disk full')
+            return real_backup(path)
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path), \
+                mock.patch.object(provider_update, '_backup_artifact',
+                                  side_effect=fail_on_desktop):
+            with self.assertRaises(OSError):
+                appimage_provider.update_from_url(manager, el)
+
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+        self.assertEqual(Path(desktop).read_text(), old_desktop)
+        self.assertEqual(self._rollback_leftovers(), [])
+
+    def test_update_dwarfs_snapshot_failure_discards_backups(self):
+        appimage, desktop, _icon = self.install_fake_app()
+        old_body = Path(appimage).read_bytes()
+        old_desktop = Path(desktop).read_text()
+        new_path, _new_body = self._write_dwarfs_appimage(extra=b'G' * 512)
+        el = appimage_provider.list_installed()[0]
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v8.1.0'
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path), \
+                mock.patch.object(Config, 'snapshot_app_config',
+                                  side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                appimage_provider.update_from_url(manager, el)
+
+        self.assertEqual(Path(appimage).read_bytes(), old_body)
+        self.assertEqual(Path(desktop).read_text(), old_desktop)
+        self.assertEqual(self._rollback_leftovers(), [])
+
+    def test_update_dwarfs_holds_install_lock_across_before_replace(self):
+        _appimage, _desktop, _icon = self.install_fake_app()
+        new_path, _new_body = self._write_dwarfs_appimage(extra=b'L' * 256)
+        el = appimage_provider.list_installed()[0]
+        manager = updaters.StaticFileUpdater(el)
+        manager.available_version = 'v7.0.0'
+        events = []
+
+        @contextmanager
+        def recording_lock():
+            events.append('lock-enter')
+            try:
+                yield
+            finally:
+                events.append('lock-exit')
+
+        def before_replace():
+            events.append('before_replace')
+
+        with mock.patch.object(manager, 'fetch', return_value=new_path), \
+                mock.patch.object(provider_update, '_install_lock',
+                                  recording_lock):
+            appimage_provider.update_from_url(
+                manager, el, before_replace=before_replace)
+        self.assertEqual(events, ['lock-enter', 'before_replace',
+                                  'lock-exit'])
 
     def test_update_without_source_errors(self):
         self.install_fake_app()

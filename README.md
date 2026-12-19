@@ -66,8 +66,11 @@ re-probes when reopened.
   AppImage is never executed to read its metadata.
 - AppImage detection accepts the type-1/type-2 magic bytes; magicless
   type-2 builds (modern images that omit the optional `AI\x02` magic) are
-  still detected via the ELF header plus a squashfs magic at the
-  section-header-table offset.
+  still detected via the ELF header plus a squashfs magic or a DwarFS
+  v1/v2 header at the section-header-table offset. DwarFS-payload
+  AppImages can be updated in place when already integrated; their
+  metadata is not readable, so integrating a new DwarFS image still
+  fails without executing it.
 
 Security posture (marketplace security-review tag v0.4.2, a historical
 tag — not the plugin version): all
