@@ -409,6 +409,158 @@ else
   FAILED="qml-no-required-prop"
 fi
 
+# Rule 3: an id is never a property of the object it names, so
+# `root.<id>` (or a controller's `panel.<id>`) reads undefined and throws
+# at runtime while the component still compiles: nothing above can see it.
+# That is how the settings card's Cancel button and Escape died silently
+# (Panel.qml called `root.settingsCtl.discardSettings()`, which is
+# "TypeError: Cannot call method 'discardSettings' of undefined").
+# Flag every such reference; use the id directly or expose a property alias.
+if python3 - <<'PY'
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path.cwd()
+QML = sorted(ROOT.glob('*.qml'))
+errors = []
+
+
+def err(path, lineno, msg):
+    where = f'{path.relative_to(ROOT)}:{lineno}'
+    errors.append(where)
+    print(f'::error::[qml-id-member-gate] {where}: {msg}')
+
+
+def strip_comments_and_strings(text):
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            while i < n and text[i] != '\n':
+                out.append(' ')
+                i += 1
+            continue
+        if c == '/' and i + 1 < n and text[i + 1] == '*':
+            while i < n and not (text[i] == '*' and i + 1 < n
+                                 and text[i + 1] == '/'):
+                out.append('\n' if text[i] == '\n' else ' ')
+                i += 1
+            out.append('  ')
+            i += 2
+            continue
+        if c == chr(34) or c == chr(39):
+            quote = c
+            out.append(' ')
+            i += 1
+            while i < n and text[i] != quote:
+                if text[i] == chr(92):
+                    out.append(' ')
+                    i += 1
+                    if i < n:
+                        out.append('\n' if text[i] == '\n' else ' ')
+                        i += 1
+                    continue
+                out.append('\n' if text[i] == '\n' else ' ')
+                i += 1
+            out.append(' ')
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def depth_map(text):
+    out = []
+    depth = 0
+    for c in text:
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+        out.append(depth)
+    return out
+
+
+ID_RE = re.compile(r'(?<![\w.])id\s*:\s*([A-Za-z_]\w*)')
+PROP_RE = re.compile(r'^\s*(?:(?:default|required)\s+)*(?:readonly\s+)?'
+                     r'property\s+(?:alias\s+)?[\w<>\[\].]+\s+([A-Za-z_]\w*)')
+FUNC_RE = re.compile(r'^\s*function\s+([A-Za-z_]\w*)\s*\(')
+SIGNAL_RE = re.compile(r'^\s*signal\s+([A-Za-z_]\w*)')
+
+# Names an id could legitimately share with an inherited member of the base
+# type; flagging those would be a false positive.
+INHERITED = {
+    'width', 'height', 'x', 'y', 'visible', 'enabled', 'opacity', 'parent',
+    'children', 'focus', 'activeFocus', 'z', 'scale', 'rotation', 'clip',
+    'objectName', 'contentItem', 'item', 'color', 'radius', 'padding',
+    'implicitWidth', 'implicitHeight', 'font', 'text', 'spacing', 'state',
+    'states', 'transitions', 'transform', 'layer', 'data', 'resources',
+    'model', 'delegate', 'count', 'currentIndex', 'currentItem', 'screen',
+}
+
+
+def parse(path):
+    text = strip_comments_and_strings(path.read_text(encoding='utf-8'))
+    depths = depth_map(text)
+    ids = {}
+    for m in ID_RE.finditer(text):
+        if m.start() < len(depths):
+            ids.setdefault(m.group(1), depths[m.start()])
+    members = set()
+    for m in re.finditer(r'(?m)^.*$', text):
+        if m.start() >= len(depths) or depths[m.start()] != 1:
+            continue  # only the root object's own declarations
+        for rx in (PROP_RE, FUNC_RE, SIGNAL_RE):
+            mm = rx.match(m.group(0))
+            if mm:
+                members.add(mm.group(1))
+    return text, ids, members
+
+
+def flag(path, text, holder, ids, members, owner):
+    pattern = re.compile(r'\b' + re.escape(holder)
+                         + r'\s*\.\s*([A-Za-z_]\w*)')
+    for m in pattern.finditer(text):
+        name = m.group(1)
+        if name in members or name in INHERITED or name not in ids:
+            continue
+        lineno = text.count('\n', 0, m.start()) + 1
+        err(path, lineno,
+            f'{holder}.{name} reads an id, not a member - "{name}" is an id '
+            f'in {owner}, and a QML id is never a property of the object it '
+            'names, so this reads undefined and throws at runtime (reference '
+            'the id directly, or expose it through a property alias)')
+
+
+parsed = {path: parse(path) for path in QML}
+panel_path = ROOT / 'Panel.qml'
+
+for path in QML:
+    text, ids, members = parsed[path]
+    for root_id in (name for name, depth in ids.items() if depth == 1):
+        flag(path, text, root_id, ids, members, path.name)
+    # Controllers reach the panel through a `property var panel`.
+    if path != panel_path and panel_path in parsed \
+            and re.search(r'property\s+var\s+panel\b', text):
+        _, panel_ids, panel_members = parsed[panel_path]
+        flag(path, text, 'panel', panel_ids, panel_members, 'Panel.qml')
+
+if errors:
+    print(f'\nqml-id-member-gate: FAIL ({len(errors)} error(s))')
+    sys.exit(1)
+print('PASS: qml-id-member-gate (no id is read as a member of the object '
+      'it names)')
+PY
+then
+  :
+else
+  FAILED="${FAILED:+$FAILED }qml-id-member-gate"
+fi
+
 if [ -n "$FAILED" ]; then
   printf 'FAIL: %s\n' "$FAILED"
   exit 1

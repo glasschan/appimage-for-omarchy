@@ -17,7 +17,24 @@ Item {
   property int editDelay: 5
   property var pendingSettingKeys: []
 
+  // Model.state is a plain JS object, so a binding that reads it never
+  // invalidates when the store changes. Without this stamp settingsDirty kept
+  // whatever it last computed: after a successful save the card still said
+  // "Unsaved changes" and the gear refused to close it.
+  property int storeStamp: 0
+
+  // The shared backend Process is single-flight: a call started while another
+  // one runs comes back as a WAIT, not a failure. A WAIT used to abort the
+  // save chain and the reload threw the user's edit away, so a background
+  // poll was enough to lose it. Save now re-queues the key and retries on a
+  // short timer, bounded so a wedged backend still ends in a visible failure.
+  property int settingSaveRetries: 0
+  readonly property int maxSettingSaveRetries: 80
+  readonly property int settingSaveRetryMs: 250
+
   readonly property bool settingsDirty: {
+    // Touch the stamp so this binding depends on it (see storeStamp).
+    var stamp = storeStamp
     var settings = panel.modelApi.state.settings
     return editEnabled !== settings.enabled
       || editInterval !== settings.intervalMinutes
@@ -30,6 +47,9 @@ Item {
     editEnabled = settings.enabled
     editInterval = settings.intervalMinutes
     editDelay = settings.delayMinutes
+    // The working copies may be unchanged (a reload right after a save), so
+    // bump the stamp to make settingsDirty re-evaluate against the store.
+    storeStamp++
   }
 
   function discardSettings() {
@@ -80,6 +100,7 @@ Item {
       return
     }
     settingsBusy = true
+    settingSaveRetries = 0
     pendingSettingKeys = queue
     runNextSettingSave()
   }
@@ -87,7 +108,9 @@ Item {
   function runNextSettingSave() {
     if (!settingsBusy) return
     if (pendingSettingKeys.length === 0) {
+      settingRetryTimer.stop()
       pendingSettingKeys = []
+      settingSaveRetries = 0
       settingsBusy = false
       loadSettingsCard()
       panel.modelApi.setStatus(panel.strings.settingsSaved)
@@ -95,10 +118,33 @@ Item {
     }
     var kv = pendingSettingKeys.shift()
     panel.callBackend(["--set-setting", kv, "--json"], null, function(result) {
+      if (result.wait === true
+          && settingSaveRetries < maxSettingSaveRetries) {
+        // Another operation owns the shared Process: keep the key and try
+        // again shortly instead of dropping the edit (see settingSaveRetries).
+        pendingSettingKeys.unshift(kv)
+        settingSaveRetries++
+        settingRetryTimer.restart()
+        return
+      }
+      if (result.wait === true) {
+        // Still busy after the whole retry budget (a --list-updates sweep
+        // holds the shared Process for up to its 120 s watchdog): keep the
+        // edit and say so, so Save can be pressed again. Reloading here would
+        // silently revert what the user typed.
+        settingRetryTimer.stop()
+        pendingSettingKeys = []
+        settingSaveRetries = 0
+        settingsBusy = false
+        panel.reportFailure(result, "set-setting")
+        return
+      }
       if (!result.ok) {
         // Abort the chain on failure; the reload keeps the card honest
         // about what actually stuck.
+        settingRetryTimer.stop()
         pendingSettingKeys = []
+        settingSaveRetries = 0
         settingsBusy = false
         panel.reportFailure(result, "set-setting")
         loadSettingsCard()
@@ -106,5 +152,12 @@ Item {
       }
       runNextSettingSave()
     })
+  }
+
+  Timer {
+    id: settingRetryTimer
+    interval: settingsCtl.settingSaveRetryMs
+    repeat: false
+    onTriggered: settingsCtl.runNextSettingSave()
   }
 }
