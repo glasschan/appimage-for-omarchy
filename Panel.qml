@@ -450,7 +450,7 @@ Panel {
     else if (root.previewOpen) root.dismissPreview()
     else if (root.pickerOpen) root.closePicker()
     else if (root.sourceEditId !== "") root.closeSourceEditor()
-    else if (root.settingsOpen) root.settingsCtl.discardSettings()
+    else if (root.settingsOpen) settingsCtl.discardSettings()
     else root.requestClose()
   }
 
