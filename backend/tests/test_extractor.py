@@ -373,11 +373,11 @@ class SuperblockQuotaTests(unittest.TestCase):
 
     def test_vfs_path_gated_by_superblock_quota(self):
         # round-6: the stdlib VFS reader used to return BEFORE the quota
-        # preflight — every path now passes the same gate first
+        # preflight — every path now passes the VFS gate first
         path = self._garbage_appimage()
         vfs = mock.Mock()
         with mock.patch.object(extractor, '_superblock_quota',
-                               return_value=(extractor.MAX_EXTRACT_FILES + 1,
+                               return_value=(extractor.MAX_VFS_FILES + 1,
                                              0)), \
                 mock.patch.object(extractor, '_VfsSource', vfs), \
                 mock.patch.object(extractor.elf, 'get_squashfs_offset',
@@ -385,6 +385,86 @@ class SuperblockQuotaTests(unittest.TestCase):
             with self.assertRaisesRegex(SquashfsError, 'quota'):
                 extractor._open_source(path)
         vfs.assert_not_called()
+
+    def test_vfs_quota_enforcement(self):
+        with self.assertRaisesRegex(SquashfsError, 'quota'):
+            extractor._enforce_vfs_quotas(extractor.MAX_VFS_FILES + 1, 0)
+        with self.assertRaisesRegex(SquashfsError, 'quota'):
+            extractor._enforce_vfs_quotas(0, extractor.MAX_VFS_BYTES + 1)
+        extractor._enforce_vfs_quotas(1, 1)
+
+    def test_vfs_allows_inodes_above_extraction_quota(self):
+        # legitimate large images: between the strict extraction cap and
+        # the looser VFS metadata cap, the in-memory reader succeeds and
+        # no external extractor is consulted
+        path = self._garbage_appimage()
+        vfs = mock.Mock()
+        with mock.patch.object(extractor, '_superblock_quota',
+                               return_value=(extractor.MAX_EXTRACT_FILES + 1,
+                                             0)), \
+                mock.patch.object(extractor, '_VfsSource',
+                                  return_value=vfs), \
+                mock.patch.object(extractor.elf, 'get_squashfs_offset',
+                                  return_value=0), \
+                mock.patch.object(extractor.shutil, 'which') as which, \
+                mock.patch.object(extractor, 'run_command') as run_command:
+            source, extracted = extractor._open_source(path)
+        self.assertIs(source, vfs)
+        self.assertIsNone(extracted)
+        which.assert_not_called()
+        run_command.assert_not_called()
+
+    def test_vfs_failure_enforces_extraction_quota_before_external(self):
+        # when the VFS reader fails on an over-extract-quota image, the
+        # stricter quota refuses before any external extractor is checked
+        path = self._garbage_appimage()
+        with mock.patch.object(extractor, '_superblock_quota',
+                               return_value=(extractor.MAX_EXTRACT_FILES + 1,
+                                             0)), \
+                mock.patch.object(extractor, '_VfsSource',
+                                  side_effect=SquashfsError('stdlib failed')), \
+                mock.patch.object(extractor.elf, 'get_squashfs_offset',
+                                  return_value=0), \
+                mock.patch.object(extractor.shutil, 'which') as which, \
+                mock.patch.object(extractor, 'run_command') as run_command:
+            with self.assertRaisesRegex(SquashfsError, 'extraction quota'):
+                extractor._open_source(path)
+        which.assert_not_called()
+        run_command.assert_not_called()
+
+    def test_preview_in_place_over_vfs_quota_returns_empty(self):
+        path = self._garbage_appimage()
+        vfs = mock.Mock()
+        with mock.patch.object(extractor, '_superblock_quota',
+                               return_value=(extractor.MAX_VFS_FILES + 1,
+                                             0)), \
+                mock.patch.object(extractor, '_VfsSource', vfs), \
+                mock.patch.object(extractor.elf, 'get_squashfs_offset',
+                                  return_value=0):
+            self.assertEqual(extractor.read_desktop_entry_in_place(path),
+                             ('', ''))
+        vfs.assert_not_called()
+
+    def test_preview_in_place_uses_vfs_quota(self):
+        # above the strict extraction cap but within the VFS cap: preview
+        # metadata still reads via the in-memory VFS source
+        path = self._garbage_appimage()
+        source = mock.Mock()
+        entry = mock.Mock()
+        entry.getName.return_value = 'Large App'
+        entry.get.return_value = '1.2.3'
+        with mock.patch.object(extractor, '_superblock_quota',
+                               return_value=(extractor.MAX_EXTRACT_FILES + 1,
+                                             0)), \
+                mock.patch.object(extractor, '_VfsSource',
+                                  return_value=source), \
+                mock.patch.object(extractor, '_find_desktop_file',
+                                  return_value=('app.desktop', entry)), \
+                mock.patch.object(extractor.elf, 'get_squashfs_offset',
+                                  return_value=0):
+            self.assertEqual(extractor.read_desktop_entry_in_place(path),
+                             ('Large App', '1.2.3'))
+        source.close.assert_called_once_with()
 
 
 if __name__ == '__main__':

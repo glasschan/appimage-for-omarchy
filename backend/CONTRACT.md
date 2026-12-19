@@ -299,7 +299,8 @@ preview and confirm; nothing is cached or trusted across the two).
   error document (exit 1), `--json` never downgrades it to `static`.
 - **The AppImage is never executed.** For local files the embedded
   desktop entry is read in place (stdlib squashfs reader, bounded by the
-  same superblock quotas extraction uses, nothing written to disk).
+  separate in-memory VFS metadata quotas — 100 000 inodes / 1 GiB —
+  nothing written to disk).
 - A missing path, a non-regular file, a non-AppImage file and a
   non-https `scheme://` URL (integrate's egress policy) produce the
   typed error document (exit 1).
@@ -1206,10 +1207,15 @@ ignored token.
   recorded at install time in `apps.ini`, or inside the managed-folder
   layout (icon additionally must match the desktop id's stem). Directories
   and FIFOs are never removed.
-- **Extraction quotas** — external extractors list the image first and
-  refuse to extract past 20 000 entries / 512 MiB (fail closed); the
-  extracted tree is sanitized afterwards (symlinks escaping the temp root
-  are unlinked, quotas re-checked).
+- **Extraction quotas** — superblock quotas are split by path and fail
+  closed: the in-memory VFS metadata reader is bounded at 100 000 inodes /
+  1 GiB (it never extracts to disk); if it fails and external extraction
+  becomes necessary, the stricter 20 000 entries / 512 MiB extraction
+  quotas are enforced before any external extractor is considered. An
+  unreadable superblock refuses both paths. External extractors also list
+  the image first and refuse to extract past 20 000 entries / 512 MiB;
+  the extracted tree is sanitized afterwards (symlinks escaping the temp
+  root are unlinked, quotas re-checked).
 - **Process identity** — a process belongs to an AppImage only when its
   `/proc/<pid>/exe` proves it: the AppImage path itself (the type-2 runtime
   parent) or a path under a `fuse.*` mount that `/proc/mounts` attributes

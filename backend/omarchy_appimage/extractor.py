@@ -40,6 +40,12 @@ MAX_ICON_BYTES = 8 * 1024 * 1024
 MAX_EXTRACT_FILES = 20_000
 MAX_EXTRACT_BYTES = 512 * 1024 * 1024
 
+# VFS metadata quotas: the pure-Python reader only reads bounded metadata
+# in memory, so legitimate large images are allowed a higher ceiling than
+# external extraction and sanitization.
+MAX_VFS_FILES = 100_000
+MAX_VFS_BYTES = 1024 * 1024 * 1024
+
 # Aggregate metadata-read bounds for root desktop discovery: a crafted image
 # cannot make the metadata pass decompress unbounded desktop entries.
 MAX_DESKTOP_CANDIDATES = 64
@@ -324,6 +330,17 @@ def _enforce_quotas(files: int, total_bytes: int):
                              f'(max {MAX_EXTRACT_BYTES})')
 
 
+def _enforce_vfs_quotas(files: int, total_bytes: int):
+    """Fail closed when the superblock exceeds the in-memory VFS
+    metadata ceilings (inode count and stored filesystem length)."""
+    if files > MAX_VFS_FILES:
+        raise _QuotaExceeded(f'VFS metadata quota exceeded: superblock '
+                             f'shows {files} inodes (max {MAX_VFS_FILES})')
+    if total_bytes > MAX_VFS_BYTES:
+        raise _QuotaExceeded(f'VFS metadata quota exceeded: image stores '
+                             f'{total_bytes} bytes (max {MAX_VFS_BYTES})')
+
+
 def _sanitize_extracted(root: str):
     """Post-extraction backstop: unlink symlinks whose target escapes
     `root` (file AND directory symlinks, since os.walk reports the latter
@@ -419,13 +436,15 @@ def _check_listing_quota(command: list, pattern, stdin=None):
 
 def _open_source(appimage_path: str) -> tuple:
     """Return (source, extracted_dir_or_None). Raises on total failure."""
-    # Quota preflight from the superblock BEFORE anything reads the image:
-    # one verdict shared by every path, the stdlib VFS reader included.
+    # Superblock preflight BEFORE anything reads the image. The in-memory
+    # VFS reader only touches bounded metadata, so it gets the looser VFS
+    # quotas; external extraction keeps the strict extraction quotas.
     # An unreadable superblock means the image cannot be quota-checked at
-    # all, so extraction is refused outright.
+    # all, so both paths are refused outright.
     try:
         offset = elf.get_squashfs_offset(appimage_path)
-        _enforce_quotas(*_superblock_quota(appimage_path, offset))
+        inode_count, total_bytes = _superblock_quota(appimage_path, offset)
+        _enforce_vfs_quotas(inode_count, total_bytes)
     except SquashfsError:
         raise
     except (struct.error, ValueError, OSError) as e:
@@ -439,6 +458,10 @@ def _open_source(appimage_path: str) -> tuple:
     except (SquashfsError, struct.error, ValueError) as e:
         logging.info('stdlib squashfs reader failed (%s); trying external '
                      'extractors', e)
+
+    # External extraction writes to disk, so enforce the stricter
+    # extraction quotas before any external extractor is considered.
+    _enforce_quotas(inode_count, total_bytes)
 
     extracted_dir = None
 
@@ -624,13 +647,14 @@ def read_desktop_entry_in_place(appimage_path: str) -> tuple:
     runs, and the AppImage is never executed. Used by
     --preview-integrate.
 
-    The same superblock quota preflight as _open_source runs first.
+    The same superblock VFS metadata quota preflight as _open_source runs
+    first.
 
     Returns ('', '') when the image cannot be read in place: preview
     metadata is advisory and never fatal."""
     try:
         offset = elf.get_squashfs_offset(appimage_path)
-        _enforce_quotas(*_superblock_quota(appimage_path, offset))
+        _enforce_vfs_quotas(*_superblock_quota(appimage_path, offset))
     except Exception as e:
         logging.info('in-place metadata read impossible for %s (%s)',
                      appimage_path, e)

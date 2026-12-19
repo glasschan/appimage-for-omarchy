@@ -4,6 +4,16 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### Unreleased
+
+- **Allow large SquashFS AppImages via in-memory metadata.** Legitimate
+  AppImages with more than 20 000 inodes (such as mkw-recomp and bbport)
+  previously failed `--integrate`/`--update`. The pure-Python VFS reader
+  now has its own 100 000-inode / 1 GiB metadata quota while external
+  disk extractors and their listing/sanitization backstops keep the
+  stricter 20 000-entry / 512 MiB quota; the stricter quota is enforced
+  before any external extractor runs (#67).
+
 ### 0.15.0
 
 - **Update DwarFS AppImages in place.** Some modern AppImages carry a
