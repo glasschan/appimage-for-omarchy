@@ -4,7 +4,7 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
-### Unreleased
+### 0.15.0
 
 - **Update DwarFS AppImages in place.** Some modern AppImages carry a
   DwarFS payload instead of SquashFS, so metadata extraction cannot read
@@ -15,7 +15,9 @@ for each tag.
   rollback on failure. Magicless DwarFS type-2 images are detected too,
   unsupported DwarFS major versions and `--keep-both` are refused before
   writing, and integrating a brand-new DwarFS image remains unsupported
-  because its metadata cannot be extracted.
+  because its metadata cannot be extracted. Thanks to @murilocb for
+  reporting #65 and contributing the original DwarFS update implementation
+  in #66.
 
 ### 0.14.0
 
