@@ -42,7 +42,7 @@ SQUASHFS_INVALID_FRAG = 0xFFFFFFFF
 # gets an explicit ceiling. Legit AppImages sit orders of magnitude under
 # all of them.
 SQUASHFS_MAX_DIR_LISTING_BYTES = 1 << 20       # one directory's listing
-SQUASHFS_MAX_FRAGMENT_COUNT = 20_000           # matches the file quota
+SQUASHFS_MAX_FRAGMENT_COUNT = 20_000           # matches the disk-extraction quota
 SQUASHFS_MAX_INODE_SPAN = 256 * 1024           # metadata bytes per inode
 SQUASHFS_MAX_CACHED_META_BLOCKS = 2048         # ~16 MiB of cached blocks
 SQUASHFS_MAX_CACHED_STREAMS = 128              # ~9 MiB of cached streams
