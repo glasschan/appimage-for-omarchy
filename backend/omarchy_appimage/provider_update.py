@@ -8,9 +8,9 @@ import os
 from . import elf, extractor, updaters
 from .desktop_entry import DesktopEntry
 from .ini_config import Config
-from .install_writes import _atomic_install, _install_lock
-from .provider_install import (_backup_artifact, _discard_backup,
-                               _restore_artifact)
+from .install_writes import (_atomic_install, _backup_artifact,
+                             _discard_backup, _install_lock,
+                             _restore_artifact)
 from .provider_types import (AppImageListElement, AppImageUpdateLogic,
                              InternalError, _HASH_SUFFIX_RE)
 

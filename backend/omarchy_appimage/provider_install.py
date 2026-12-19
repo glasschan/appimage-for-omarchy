@@ -7,14 +7,13 @@
 import logging
 import os
 import shlex
-import shutil
-import stat
 import sys
-import tempfile
 from types import SimpleNamespace
 
 from .install_writes import (_atomic_install, _atomic_install_verified,
-                             _atomic_write_bytes, _install_lock)
+                             _atomic_write_bytes, _backup_artifact,
+                             _discard_backup, _install_lock,
+                             _restore_artifact)
 from .desktop_entry import DesktopEntry
 from . import constants, launch, settings
 from .ini_config import Config
@@ -22,74 +21,6 @@ from .install_writes import _resolve_install_names, _taken_desktop_ids
 from .provider_types import (AppImageListElement, AppImageUpdateLogic,
                              InstallPlan, InstalledStatus, InternalError)
 from .utils import atomic_write, extract_terminal_arguments, run_command
-
-
-_MISSING = object()
-_DIR_SENTINEL = object()
-
-
-def _backup_artifact(path):
-    """Snapshot one existing artifact so a failed commit can restore it.
-
-    Returns `_MISSING` when the path did not exist, `_DIR_SENTINEL` for a
-    directory (which no write path can replace), otherwise the path of a
-    backup file/symlink in the same directory."""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return _MISSING
-    if stat.S_ISDIR(st.st_mode):
-        return _DIR_SENTINEL
-    directory = os.path.dirname(path) or '.'
-    fd, backup = tempfile.mkstemp(prefix='.gearlever-rollback-',
-                                  dir=directory)
-    os.close(fd)
-    os.unlink(backup)
-    try:
-        if stat.S_ISLNK(st.st_mode):
-            os.symlink(os.readlink(path), backup)
-        else:
-            try:
-                os.link(path, backup, follow_symlinks=False)
-            except OSError:
-                shutil.copy2(path, backup, follow_symlinks=False)
-    except BaseException:
-        try:
-            os.unlink(backup)
-        except OSError:
-            pass
-        raise
-    return backup
-
-
-def _restore_artifact(path, backup):
-    if backup is _DIR_SENTINEL:
-        return
-    if backup is _MISSING:
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            return
-        if stat.S_ISDIR(st.st_mode):
-            return
-        try:
-            os.unlink(path)
-        except OSError as e:
-            logging.warning('rollback: could not remove %s: %s', path, e)
-        return
-    try:
-        os.replace(backup, path)
-    except OSError as e:
-        logging.warning('rollback: could not restore %s: %s', path, e)
-
-
-def _discard_backup(backup):
-    if backup in (_MISSING, _DIR_SENTINEL):
-        return
-    try:
-        os.unlink(backup)
-    except OSError:
-        pass
 
 
 def _restore_app_config(dest_appimage: str, previous: dict,

@@ -7,12 +7,82 @@
 
 import contextlib
 import fcntl
+import logging
 import os
+import shutil
 import stat
 import tempfile
 
 from .provider_types import InternalError
 from .utils import remove_special_chars
+
+
+_MISSING = object()
+_DIR_SENTINEL = object()
+
+
+def _backup_artifact(path):
+    """Snapshot one existing artifact so a failed commit can restore it.
+
+    Returns `_MISSING` when the path did not exist, `_DIR_SENTINEL` for a
+    directory (which no write path can replace), otherwise the path of a
+    backup file/symlink in the same directory."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return _MISSING
+    if stat.S_ISDIR(st.st_mode):
+        return _DIR_SENTINEL
+    directory = os.path.dirname(path) or '.'
+    fd, backup = tempfile.mkstemp(prefix='.gearlever-rollback-',
+                                  dir=directory)
+    os.close(fd)
+    os.unlink(backup)
+    try:
+        if stat.S_ISLNK(st.st_mode):
+            os.symlink(os.readlink(path), backup)
+        else:
+            try:
+                os.link(path, backup, follow_symlinks=False)
+            except OSError:
+                shutil.copy2(path, backup, follow_symlinks=False)
+    except BaseException:
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+        raise
+    return backup
+
+
+def _restore_artifact(path, backup):
+    if backup is _DIR_SENTINEL:
+        return
+    if backup is _MISSING:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            return
+        try:
+            os.unlink(path)
+        except OSError as e:
+            logging.warning('rollback: could not remove %s: %s', path, e)
+        return
+    try:
+        os.replace(backup, path)
+    except OSError as e:
+        logging.warning('rollback: could not restore %s: %s', path, e)
+
+
+def _discard_backup(backup):
+    if backup in (_MISSING, _DIR_SENTINEL):
+        return
+    try:
+        os.unlink(backup)
+    except OSError:
+        pass
 
 
 def _resolve_install_names(source_basename: str, desktop_name, version: str,
