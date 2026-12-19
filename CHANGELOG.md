@@ -4,8 +4,12 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
-### Unreleased
+### 0.16.0
 
+- **Settings card Save and Cancel work again.** Cancel and Escape no
+  longer fail on the update-check cadence card, and Save keeps an edit
+  made while the shared backend was busy instead of reverting it (the
+  unsaved-changes marker also clears after a successful save).
 - **Per-app opt-in for unverified static URL updates.** A plain
   `StaticFileUpdater` source is check-only by default; setting the
   optional `allow_unverified` key on that app lets `--update`, `--async`
