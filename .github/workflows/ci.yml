@@ -1,28 +1,26 @@
 # CI for "AppImage for Omarchy".
 #
-# Support floor: Python 3.11 (stdlib only). The backend matrix covers
-# 3.11, 3.12, 3.13 and 3.14; below 3.14 the zstd CLI fallback is installed
-# and exercised. Releases test/build on 3.14.
+# Support floor: Python 3.11 (stdlib only). Pull requests test the floor and
+# the release interpreter (3.11, 3.14); pushes to main also exercise the
+# intermediate versions (3.12, 3.13). Below 3.14 the zstd CLI fallback is
+# installed and exercised. Releases test/build on 3.14.
 #
-# Lean by design (PRD §2): jobs run on the repo self-hosted runner (`vps-ci`,
-# runner `appimage-ci` on the VPS) — no Omarchy or Quickshell preinstalled.
-# They cover exactly what the project accepts:
-#   backend          — the stdlib-only unittest suite (Python 3.11–3.14,
-#                      ResourceWarnings are errors; includes
-#                      test_security_coverage, the gate-4 manifest)
-#   frontend-js      — lib/*.js parser harness on Node
-#   lint-syntax      — python compileall, node --check on lib/*.js, ruff
-#                      (ruff config is dev-only in pyproject.toml)
-#   plugin-manifest  — manifest/repo hygiene, GPL headers and the PRD §2
-#                      < 1MB runtime size budget via the shared
-#                      scripts/ci/manifest-check.py (also run by release.yml)
-#   security-gates   — gate 1 (backend invariant greps, the shared
-#                      scripts/ci/security-gates.sh)
-#   qml-gates        — local QML component property + id.member gate
-#                      (scripts/ci/qml-property-gate.sh)
+# Lean by design (PRD §2): jobs run on ONE self-hosted runner (`vps-ci`,
+# runner `appimage-ci` on the VPS) — no Omarchy or Quickshell preinstalled,
+# and the jobs below are serialized by that single runner, so every extra
+# job costs wall time. They cover exactly what the project accepts:
+#   backend          — the stdlib-only unittest suite (ResourceWarnings are
+#                      errors; includes test_security_coverage, the gate-4
+#                      manifest). PRs: 3.11 + 3.14; push main: 3.11–3.14.
+#   static-checks    — one job, one checkout/setup, all the fast gates:
+#                      manifest/repo hygiene + GPL + < 1MB size budget
+#                      (manifest-check.py), python compileall + node --check
+#                      + ruff (syntax-check.sh), the lib/*.js parse harness,
+#                      security gate 1 (backend invariant greps), and the
+#                      local QML property + id.member gate.
 #   qml-compile      — real Quickshell compile of every QML entry point in
 #                      a pinned Arch container under headless sway; skips
-#                      fail the job (no silent skip)
+#                      fail the job (no silent skip).
 name: CI
 
 on:
@@ -41,7 +39,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.12', '3.13', '3.14']
+        # Full matrix on main; PRs cover the support floor and release version.
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11", "3.14"]' || '["3.11", "3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -62,24 +61,10 @@ jobs:
         # security-regression coverage manifest. No extra step needed.
         run: python3 -W error::ResourceWarning -m unittest discover -s backend/tests -v
 
-  frontend-js:
-    name: Frontend JS parse harness
+  static-checks:
+    name: Static checks (manifest, syntax, JS, security, QML gates)
     runs-on: [self-hosted, linux, vps-ci]
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 'lts/*'
-
-      - name: lib/*.js parse harness
-        run: node tests-js/parse-harness.mjs
-
-  lint-syntax:
-    name: Python & JS syntax/lint
-    runs-on: [self-hosted, linux, vps-ci]
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -91,46 +76,30 @@ jobs:
         with:
           node-version: 'lts/*'
 
-      - name: Install ruff (dev-only linter, not a runtime dependency)
-        run: python3 -m pip install --disable-pip-version-check ruff
-
-      - name: Python compile, JS syntax and ruff lint
-        run: bash scripts/ci/syntax-check.sh
-
-  plugin-manifest:
-    name: Manifest, hygiene, GPL & size budget
-    runs-on: [self-hosted, linux, vps-ci]
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
+      # Shared with release.yml: manifest, repo hygiene, GPL headers and the
+      # runtime raw-size budget (< 1MB, PRD §2).
       - name: Manifest and repo hygiene
         run: python3 scripts/ci/manifest-check.py manifest
 
       - name: Runtime size budget (< 1MB, PRD §2)
         run: python3 scripts/ci/manifest-check.py size
 
-  security-gates:
-    name: Security gates (backend invariants)
-    runs-on: [self-hosted, linux, vps-ci]
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
+      - name: Install ruff (dev-only linter, not a runtime dependency)
+        run: python3 -m pip install --disable-pip-version-check ruff
+
+      - name: Python compile, JS syntax and ruff lint
+        run: bash scripts/ci/syntax-check.sh
+
+      - name: lib/*.js parse harness
+        run: node tests-js/parse-harness.mjs
 
       # Gate 1: backend invariant greps (shared with release.yml so the two
       # can never drift). The former gate 2 (shellcheck) and gate 3 (deploy
       # smoke test) died with the bundled install/uninstall scripts — the
       # marketplace requires plugins to install via `omarchy plugin add`,
       # which has no repo-side scripts to check.
-      - name: Backend invariant greps
+      - name: Security gates (backend invariant greps)
         run: bash scripts/ci/security-gates.sh
-
-  qml-gates:
-    name: QML property gate
-    runs-on: [self-hosted, linux, vps-ci]
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
 
       # Every property assigned to one of our own QML components must exist
       # on that component, and every id.member read/write/call inside a
