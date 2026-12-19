@@ -4,8 +4,9 @@
 # 3.11, 3.12, 3.13 and 3.14; below 3.14 the zstd CLI fallback is installed
 # and exercised. Releases test/build on 3.14.
 #
-# Lean by design (PRD §2): quick jobs on stock runners — no Omarchy or
-# Quickshell preinstalled. They cover exactly what the project accepts:
+# Lean by design (PRD §2): jobs run on the repo self-hosted runner (`vps-ci`,
+# runner `appimage-ci` on the VPS) — no Omarchy or Quickshell preinstalled.
+# They cover exactly what the project accepts:
 #   backend          — the stdlib-only unittest suite (Python 3.11–3.14,
 #                      ResourceWarnings are errors; includes
 #                      test_security_coverage, the gate-4 manifest)
@@ -35,7 +36,8 @@ permissions:
 jobs:
   backend:
     name: Backend tests (python ${{ matrix.python-version }}, stdlib only)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -62,7 +64,8 @@ jobs:
 
   frontend-js:
     name: Frontend JS parse harness
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -75,7 +78,8 @@ jobs:
 
   lint-syntax:
     name: Python & JS syntax/lint
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -95,7 +99,8 @@ jobs:
 
   plugin-manifest:
     name: Manifest, hygiene, GPL & size budget
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -107,7 +112,8 @@ jobs:
 
   security-gates:
     name: Security gates (backend invariants)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -121,7 +127,8 @@ jobs:
 
   qml-gates:
     name: QML property gate
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -135,11 +142,12 @@ jobs:
 
   qml-compile:
     name: QML compile check (Quickshell, headless)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      # Quickshell is unavailable on stock ubuntu runners, so compile all
+      # Quickshell is not installed on the self-hosted runner, so compile all
       # entry points in a pinned Arch container with pinned Omarchy shell
       # modules. qml-compile-check.sh runs with QML_COMPILE_REQUIRE=1, so a
       # missing engine/display is a failure, never a silent skip.

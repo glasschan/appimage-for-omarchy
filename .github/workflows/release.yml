@@ -29,7 +29,8 @@ permissions:
 jobs:
   qml-compile:
     name: QML compile check (Quickshell, headless)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +41,8 @@ jobs:
 
   build:
     name: Test, verify & package
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 20
     needs: qml-compile
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -240,7 +242,8 @@ jobs:
     name: Publish GitHub Release
     if: github.event_name == 'push'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, vps-ci]
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
