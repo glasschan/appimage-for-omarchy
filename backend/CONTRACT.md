@@ -32,7 +32,9 @@ python3 <plugin_dir>/backend/main.py [OPTION]...
   used by `--pick-file` only (a missing binary is a typed `unavailable`
   result, never a failure).
 - The AppImage is **never executed** (metadata is read with a built-in
-  squashfs reader; updates download and re-integrate the new file).
+  squashfs reader; updates download and replace the managed file.
+  DwarFS-payload updates replace in place using the installed desktop
+  entry because their metadata is unreadable).
 - `OMARCHY_APPIMAGE_DEBUG=1` enables debug logging (stderr), including
   `--update` download progress.
 
@@ -597,6 +599,16 @@ byte is downloaded.
   Codeberg, Forgejo) fails the download with a clear refusal message —
   exit 1, error document — even though the availability check may still
   report the update.
+- **DwarFS payloads.** Type-2 updates whose ELF payload at the
+  section-header-table offset starts with `DWARFS` major version 1 or 2
+  are updated in place through the installed desktop entry under the
+  plugin-wide install lock. A release tag updates `X-AppImage-Version`
+  in the desktop entry and the apps.ini `version` record; a versionless
+  source leaves the desktop entry byte-for-byte unchanged and logs that
+  the existing version was kept. `--keep-both` is refused before any
+  write, and an unsupported DwarFS major version is refused before the
+  AppImage-type check. Payload, desktop entry and apps.ini writes roll
+  back together if any step fails.
 - `--keep-both` installs the new release next to the old one (KEEP logic,
   version-suffixed filename); default replaces in place (REPLACE, same
   filename + desktop id, so the app-menu entry stays valid). `--keep-both`

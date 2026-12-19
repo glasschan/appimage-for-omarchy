@@ -4,6 +4,19 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### Unreleased
+
+- **Update DwarFS AppImages in place.** Some modern AppImages carry a
+  DwarFS payload instead of SquashFS, so metadata extraction cannot read
+  them and updates previously aborted after a verified download. Updates
+  now detect DwarFS v1/v2 from the ELF payload header and replace the
+  payload atomically under the install lock using the existing desktop
+  entry, syncing `X-AppImage-Version` and the apps.ini version with full
+  rollback on failure. Magicless DwarFS type-2 images are detected too,
+  unsupported DwarFS major versions and `--keep-both` are refused before
+  writing, and integrating a brand-new DwarFS image remains unsupported
+  because its metadata cannot be extracted.
+
 ### 0.14.0
 
 - **Undo the last removal.** Removing an app moves its files to the system

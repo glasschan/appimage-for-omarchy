@@ -73,6 +73,89 @@ class ElfSyntheticTests(unittest.TestCase):
         path = self.addCleanup_tmp(data)
         self.assertEqual(elf.get_appimage_type(path), '0')
 
+    def test_dwarfs_v1_with_ai_magic(self):
+        header = bytearray(make_minimal_elf(e_shoff=0x40, e_shentsize=64,
+                                            e_shnum=1))
+        data = bytes(header) + bytes(64) + b'DWARFS' + bytes((1, 0))
+        path = self.addCleanup_tmp(data)
+        self.assertTrue(elf.has_dwarfs_payload(path))
+        self.assertEqual(elf.read_dwarfs_header(path), (1, 0))
+        self.assertEqual(elf.get_appimage_type(path), '2')
+
+    def test_dwarfs_v2_with_ai_magic(self):
+        header = bytearray(make_minimal_elf(e_shoff=0x40, e_shentsize=64,
+                                            e_shnum=1))
+        data = bytes(header) + bytes(64) + b'DWARFS' + bytes((2, 5))
+        path = self.addCleanup_tmp(data)
+        self.assertTrue(elf.has_dwarfs_payload(path))
+        self.assertEqual(elf.read_dwarfs_header(path), (2, 5))
+        self.assertEqual(elf.get_appimage_type(path), '2')
+
+    def test_dwarfs_magicless_v2(self):
+        from omarchy_appimage.provider import AppImageProvider
+        header = bytearray(make_minimal_elf(e_shoff=0x40, e_shentsize=64,
+                                            e_shnum=1))
+        header[8:11] = b'\x00\x00\x00'
+        data = bytes(header) + bytes(64) + b'DWARFS' + bytes((2, 5))
+        path = self.addCleanup_tmp(data)
+        self.assertEqual(elf.get_appimage_type(path), '2')
+        self.assertTrue(AppImageProvider().can_install_file(path))
+        self.assertTrue(elf.has_dwarfs_payload(path))
+
+    def test_squashfs_payload_is_not_dwarfs(self):
+        for magic in (b'hsqs', b'sqsh'):
+            with self.subTest(magic=magic):
+                header = make_minimal_elf(e_shoff=0x40, e_shentsize=64,
+                                          e_shnum=1)
+                data = header + bytes(64) + magic
+                path = self.addCleanup_tmp(data)
+                self.assertIsNone(elf.read_dwarfs_header(path))
+                self.assertFalse(elf.has_dwarfs_payload(path))
+
+    def test_ascii_dwarfs_blocksize_is_not_dwarfs(self):
+        header = make_minimal_elf(e_shoff=0x40, e_shentsize=64, e_shnum=1)
+        data = header + bytes(64) + b'DWARFS_BLOCKSIZE'
+        path = self.addCleanup_tmp(data)
+        self.assertEqual(elf.read_dwarfs_header(path), (95, 66))
+        self.assertFalse(elf.has_dwarfs_payload(path))
+
+    def test_magicless_ascii_dwarfs_blocksize_is_0(self):
+        header = bytearray(make_minimal_elf(e_shoff=0x40, e_shentsize=64,
+                                            e_shnum=1))
+        header[8:11] = b'\x00\x00\x00'
+        data = bytes(header) + bytes(64) + b'DWARFS_BLOCKSIZE'
+        path = self.addCleanup_tmp(data)
+        self.assertEqual(elf.get_appimage_type(path), '0')
+
+    def test_truncated_dwarfs_magic_is_not_dwarfs(self):
+        header = make_minimal_elf(e_shoff=0x40, e_shentsize=64, e_shnum=1)
+        data = header + bytes(64) + b'DWARFS'
+        path = self.addCleanup_tmp(data)
+        self.assertIsNone(elf.read_dwarfs_header(path))
+        self.assertFalse(elf.has_dwarfs_payload(path))
+
+    def test_dwarfs_edge_cases_are_not_dwarfs(self):
+        header = make_minimal_elf(e_shoff=0x40, e_shentsize=64, e_shnum=1)
+        zero_offset = self.addCleanup_tmp(
+            make_minimal_elf(e_shoff=0, e_shentsize=0, e_shnum=0))
+        truncated = self.addCleanup_tmp(header[:20])
+        non_elf = self.addCleanup_tmp(b'MZ' + b'DWARFS' + bytes((2, 5)))
+        for path in (zero_offset, truncated, non_elf,
+                     '/nonexistent/dwarfs.appimage'):
+            with self.subTest(path=path):
+                self.assertIsNone(elf.read_dwarfs_header(path))
+                self.assertFalse(elf.has_dwarfs_payload(path))
+
+    def test_unsupported_dwarfs_major_is_0(self):
+        magicless = bytearray(make_minimal_elf(e_shoff=0x40, e_shentsize=64,
+                                               e_shnum=1))
+        magicless[8:11] = b'\x00\x00\x00'
+        data = bytes(magicless) + bytes(64) + b'DWARFS' + bytes((3, 0))
+        path = self.addCleanup_tmp(data)
+        self.assertEqual(elf.read_dwarfs_header(path), (3, 0))
+        self.assertFalse(elf.has_dwarfs_payload(path))
+        self.assertEqual(elf.get_appimage_type(path), '0')
+
     def test_truncated_elf_is_0(self):
         # ELF magic but cut off inside the header: the probe must
         # degrade to '0', never raise

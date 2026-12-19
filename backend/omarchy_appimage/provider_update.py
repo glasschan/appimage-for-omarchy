@@ -3,10 +3,14 @@
 # metadata.
 
 import logging
+import os
 
-from . import extractor, updaters
+from . import elf, extractor, updaters
 from .desktop_entry import DesktopEntry
 from .ini_config import Config
+from .install_writes import (_atomic_install, _backup_artifact,
+                             _discard_backup, _install_lock,
+                             _restore_artifact)
 from .provider_types import (AppImageListElement, AppImageUpdateLogic,
                              InternalError, _HASH_SUFFIX_RE)
 
@@ -80,6 +84,111 @@ class UpdateMixin:
         el.version = installed.version
         return True
 
+    def _replace_dwarfs_payload(self, el: AppImageListElement,
+                                update_file_path: str, version: str,
+                                keep_both: bool = False,
+                                before_replace=None) -> AppImageListElement:
+        """Replace a DwarFS AppImage's payload in place.
+
+        DwarFS metadata is unreadable by the stdlib extractor, so the
+        installed app's desktop entry is the source of truth and the
+        downloaded AppImage is never executed. `--keep-both` is refused
+        before any write because the new desktop entry's name cannot be
+        derived from an unreadable payload.
+
+        The payload, desktop entry version and apps.ini record are one
+        transaction under the plugin-wide install lock: any failure
+        restores every artifact and the element attributes. A release
+        with no version keeps the desktop entry byte-for-byte unchanged."""
+        if keep_both:
+            raise InternalError(
+                'DwarFS metadata is unreadable for this AppImage, so a '
+                '--keep-both update is not available for it')
+        if not el.file_path:
+            raise InternalError(
+                'Could not resolve the AppImage path to replace')
+        desktop_path = el.desktop_file_path
+        if not desktop_path or not os.path.isfile(desktop_path):
+            raise InternalError(
+                'The installed desktop entry is needed to update this '
+                'AppImage but cannot be found')
+
+        with _install_lock():
+            try:
+                entry = DesktopEntry(path=desktop_path)
+            except OSError as e:
+                raise InternalError(
+                    f'Could not read the installed desktop entry: {e}') from e
+
+            clean_version = (version or '').strip()
+            desktop_changed = False
+            if clean_version:
+                if entry.get('X-AppImage-Version') != clean_version:
+                    entry.set_custom('X-AppImage-Version', clean_version)
+                    desktop_changed = True
+            else:
+                logging.warning(
+                    '%s: DwarFS update has no release version; keeping the '
+                    'existing desktop entry version', el.file_path)
+
+            appimage_backup = desktop_backup = None
+            try:
+                appimage_backup = _backup_artifact(el.file_path)
+                desktop_backup = _backup_artifact(desktop_path)
+                config_snapshot = Config.snapshot_app_config(el)
+                app_config = dict(config_snapshot.get('app') or {})
+                original_state = {
+                    'desktop_entry': el.desktop_entry,
+                    'version': el.version,
+                    'name': el.name,
+                    'size': el.size,
+                    'update_logic': el.update_logic,
+                    'updating_from': el.updating_from,
+                    'trusted': el.trusted,
+                }
+                payload_written = desktop_written = config_attempted = False
+                try:
+                    _atomic_install(update_file_path, el.file_path, 0o755,
+                                    before_replace=before_replace)
+                    payload_written = True
+                    if desktop_changed:
+                        entry.write_file(desktop_path)
+                        desktop_written = True
+                    el.desktop_entry = DesktopEntry(path=desktop_path)
+                    el.version = el.desktop_entry.get(
+                        'X-AppImage-Version') or el.version
+                    el.name = el.desktop_entry.getName() or el.name
+                    if app_config:
+                        updated = dict(app_config)
+                        updated['version'] = el.desktop_entry.get(
+                            'X-AppImage-Version') or ''
+                        if updated != app_config:
+                            config_attempted = True
+                            Config.set_app_config(el, updated)
+                    el.size = os.stat(el.file_path).st_size
+                    el.update_logic = AppImageUpdateLogic.REPLACE
+                    el.updating_from = None
+                    return el
+                except BaseException:
+                    if config_attempted:
+                        try:
+                            Config.restore_app_config(el, config_snapshot)
+                        except Exception as e:
+                            logging.warning(
+                                'rollback: could not restore apps.ini: %s', e)
+                    if desktop_written:
+                        _restore_artifact(desktop_path, desktop_backup)
+                    if payload_written:
+                        _restore_artifact(el.file_path, appimage_backup)
+                    for attr, value in original_state.items():
+                        setattr(el, attr, value)
+                    raise
+            finally:
+                if appimage_backup is not None:
+                    _discard_backup(appimage_backup)
+                if desktop_backup is not None:
+                    _discard_backup(desktop_backup)
+
     def update_from_url(self, manager, el: AppImageListElement,
                         keep_both=False, progress_cb=None,
                         before_replace=None) -> AppImageListElement:
@@ -97,8 +206,14 @@ class UpdateMixin:
           * on success we only clear updating_from here; update_logic is
             left set so callers can tell KEEP from REPLACE installs;
           * `before_replace` is handed to install_file: the running-app
-            grant needs one hook immediately before the atomic replace.
-        Raises InternalError when the download is not an AppImage."""
+            grant needs one hook immediately before the atomic replace;
+          * a DwarFS payload is detected from its ELF header and updated
+            in place through _replace_dwarfs_payload (same lock, version
+            sync and rollback, never executed); an unsupported DwarFS
+            format major version is refused before any write;
+          * SquashFS images keep the existing extract-and-install path.
+        Raises InternalError when the download is not an AppImage or its
+        DwarFS format version is unsupported."""
         dest_dir = extractor.new_temp_dir(prefix='appimage-update-')
         # An update is the strict path: a source that cannot prove its
         # artifact is refused before any byte is downloaded.
@@ -106,9 +221,25 @@ class UpdateMixin:
                                          progress_cb,
                                          is_appimage=self.can_install_file)
 
+        header = elf.read_dwarfs_header(update_file_path)
+        if header is not None \
+                and header[0] not in elf.SUPPORTED_DWARFS_MAJORS:
+            raise InternalError(
+                f'DwarFS format version {header[0]}.{header[1]} is not '
+                'supported')
+
         if not self.can_install_file(update_file_path):
             raise InternalError('The downloaded file is not a valid AppImage, '
                                 'please check if the provided URL is correct')
+
+        version = getattr(manager, 'available_version', '')
+        if header is not None:
+            logging.warning(
+                '%s: DwarFS payload detected; updating in place using '
+                'the installed desktop entry', el.file_path)
+            return self._replace_dwarfs_payload(
+                el, update_file_path, version, keep_both=keep_both,
+                before_replace=before_replace)
 
         list_element = self.create_list_element_from_file(update_file_path,
                                                           return_new_el=True)
@@ -118,8 +249,7 @@ class UpdateMixin:
         list_element.updating_from = el
         # The manager knows the release it downloaded: use its tag as the
         # version when the image carries none of its own.
-        self.apply_release_version(list_element,
-                                   getattr(manager, 'available_version', ''))
+        self.apply_release_version(list_element, version)
         self.install_file(list_element, before_replace=before_replace)
 
         if keep_both:
