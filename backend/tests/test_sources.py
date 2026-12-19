@@ -57,6 +57,72 @@ class PolicyTests(FakeXDGTestCase):
         self.assertIn('unverified artifact', str(caught.exception))
         self.assertEqual(download.call_count, 0)
 
+    def test_an_opted_in_source_installs_under_strict(self):
+        server = FixtureHTTPServer({'/f.appimage': (200, {}, MAGIC)})
+        self.addCleanup(server.close)
+        url = server.url('/f.appimage')
+        manager = _static(url)
+        manager.get_config = lambda: {'url': url,
+                                      'allow_unverified': 'true'}
+        manager.download_size = len(MAGIC)
+        path = manager.fetch(self.sandbox, POLICY_STRICT,
+                             is_appimage=appimage_provider.can_install_file)
+        self.assertTrue(path.endswith('download.appimage'))
+        with open(path, 'rb') as handle:
+            self.assertEqual(handle.read(), MAGIC)
+        manager.checked = True
+        self.assertIs(manager.installable(), True)
+        self.assertEqual(manager.verification_method(), 'size')
+
+    def test_an_opted_in_source_still_enforces_the_advertised_size(self):
+        server = FixtureHTTPServer({'/f.appimage': (200, {}, MAGIC)})
+        self.addCleanup(server.close)
+        url = server.url('/f.appimage')
+        manager = _static(url)
+        manager.get_config = lambda: {'url': url,
+                                      'allow_unverified': 'true'}
+        manager.download_size = len(MAGIC) + 1
+        with self.assertRaises(UpdateError) as caught:
+            manager.fetch(self.sandbox, POLICY_STRICT,
+                          is_appimage=appimage_provider.can_install_file)
+        self.assertIn('downloaded file size mismatch (expected',
+                      str(caught.exception))
+
+    def test_the_opt_in_never_reaches_a_zsync_source(self):
+        control = (200, {}, b'URL: /x\n\nno sha here\n')
+        server = FixtureHTTPServer({'/f.appimage.zsync': control})
+        self.addCleanup(server.close)
+        url = server.url('/f.appimage.zsync')
+        manager = _static(url)
+        manager.get_config = lambda: {'url': url,
+                                      'allow_unverified': 'true'}
+        self.assertIs(manager.allow_opted_in(), False)
+        with self.assertRaises(UpdateError) as caught:
+            manager.fetch(self.sandbox, POLICY_STRICT)
+        self.assertIn('no SHA-1 line', str(caught.exception))
+
+    def test_progress_is_reported_on_the_opt_in_path(self):
+        server = FixtureHTTPServer({'/f.appimage': (200, {}, MAGIC)})
+        self.addCleanup(server.close)
+        url = server.url('/f.appimage')
+        manager = _static(url)
+        manager.get_config = lambda: {'url': url,
+                                      'allow_unverified': 'true'}
+        manager.download_size = len(MAGIC)
+        progress = mock.Mock()
+        manager.fetch(self.sandbox, POLICY_STRICT, progress_cb=progress,
+                      is_appimage=appimage_provider.can_install_file)
+        self.assertTrue(progress.call_args_list)
+
+    def test_the_opt_in_is_off_by_default_and_never_for_embedded(self):
+        url = 'https://x/a.appimage'
+        self.assertIs(_static(url).allow_unverified(), False)
+        embedded = StaticFileUpdater(
+            _element(), embedded='zsync|https://x/a.AppImage.zsync')
+        embedded.get_config = lambda: {'url': url,
+                                       'allow_unverified': 'true'}
+        self.assertIs(embedded.allow_unverified(), False)
+
     def test_a_source_without_a_digest_is_refused_under_strict(self):
         download = mock.Mock()
         manager = _static('https://x/a.appimage')

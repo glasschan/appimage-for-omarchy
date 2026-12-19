@@ -554,9 +554,10 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
         self.assertIn('not usable as a job file name', err)
         self.assertNotIn('Traceback', err)
 
-    def _set_source(self, url):
+    def _set_source(self, url, **extra):
         el = appimage_provider.list_installed()[0]
-        Config.set_app_update_config(el, 'StaticFileUpdater', {'url': url})
+        Config.set_app_update_config(el, 'StaticFileUpdater',
+                                     {'url': url, **extra})
 
     def test_skipped_running_terminal_document(self):
         # source points at a closed port: any download attempt would fail
@@ -610,6 +611,24 @@ class AsyncJobCliTests(InProcessCliMixin, FakeXDGTestCase):
         # download: no SHA-1 line means no usable digest for this source
         self.assertIn('unverified artifact', doc['error'])
         self.assertIn('digest', doc['error'])
+
+    def test_opted_in_plain_static_job_updates(self):
+        fixture = download_fixture()
+        if fixture is None:
+            self.skipTest('fixture download unavailable')
+        with open(fixture, 'rb') as f:
+            body = f.read()
+        server = FixtureHTTPServer({'/f.appimage': (200, {}, body)})
+        self.addCleanup(server.close)
+        self._set_source(server.url('/f.appimage'), allow_unverified='true')
+
+        code = _job_entrypoint('fakeapp.desktop', 'fakeapp',
+                               keep_both=False, force=False)
+        self.assertEqual(code, 0)
+        doc = jobs.read_job('fakeapp.desktop')
+        self.assertEqual(doc['phase'], 'done')
+        self.assertEqual(doc['status'], 'updated')
+        self.assertGreater(doc['downloaded_bytes'], 0)
 
 
 class AsyncJobFlowTests(InProcessCliMixin, FakeXDGTestCase):

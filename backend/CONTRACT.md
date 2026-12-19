@@ -255,8 +255,10 @@ returns no matching asset, or a known-provider release URL has a malformed
 tag/filename, the command exits 1 with an error document — it never
 downgrades to an unverified case-6 static install. **`--update` and the
 update managers are unaffected**: they keep the strict mandatory-digest
-policy below, and the auto-populated cases 3–5 sources therefore still
-refuse to install updates.
+policy below, except that a plain `StaticFileUpdater` source the user
+opted in to with `allow_unverified = true` installs under the reduced
+policy, and the auto-populated cases 3–5 sources therefore still refuse
+to install updates.
 
 **Progress stream (`--integrate <url> --json`, ticket #58).** The command
 is no longer silent for the whole transfer: it emits one JSON object per
@@ -817,9 +819,19 @@ update string**).
 - `<name>` must be one of the manager names from `--list-update-managers`,
   else exit 2.
 - `key=value` pairs must match the manager's config keys **exactly**
-  (missing or extra keys → exit 2 with the required list). Boolean keys
-  accept `1/true/yes/on` and `0/false/no/off`. The manager's own
-  validation runs last (e.g. a non-HTTPS URL → exit 2).
+  (missing or extra keys → exit 2 with the required list), except that
+  `StaticFileUpdater` also accepts the optional key
+  `allow_unverified=<boolean>` in addition to the required `url`. Boolean
+  keys accept `1/true/yes/on` and `0/false/no/off`; a bad word → exit 2.
+  Unknown keys on other managers, or extra unknown keys, still exit 2.
+  The manager's own validation runs last (e.g. a non-HTTPS URL → exit 2).
+- The stored config contains only the keys given: omitting
+  `allow_unverified` stores no key (the default is off), while an explicit
+  `false` is stored as `false`.
+- After a successful set or unset, the backend runs a best-effort
+  single-app update check and refreshes this app's entry in
+  `updates-state.json` (a failure is logged and the previous entry is
+  kept).
 
 Real example output (set):
 
@@ -848,7 +860,8 @@ No source configured (exit 0, the editor keeps its blank fields):
 ```
 
 Boolean config values come back normalized as `"true"`/`"false"` strings
-(the on-disk layout `--set-update-source` stores).
+(the on-disk layout `--set-update-source` stores); `allow_unverified`
+appears in `config` when stored.
 
 ### `--list-update-managers [--json]`
 
@@ -864,11 +877,15 @@ architecture is preferred; for GitHub, a `sha256:` asset digest is
 compared against the local file when present (otherwise the size —
 availability stays informative either way, only installation demands a
 digest); `.zsync` sources use the control file's `SHA-1:` line. A plain
-`StaticFileUpdater` URL publishes no digest and reports
-`verification: "none"`: it is check-only (it can report a changed file,
-but strict `--update` refuses to install it); a `.zsync` static source
-reports `zsync-sha1`, or `size` after a control file with no `SHA-1:`
-line was read. The FTP updater is **not ported** (P2).
+`StaticFileUpdater` URL publishes no digest; it is check-only unless the
+optional key `allow_unverified = true` is set, when an update installs
+under the reduced policy and the app reports `verification: "size"`,
+`installable: true` after a check (a plain static URL names no version,
+so `available_version` stays null and detection is by size only); a
+`.zsync` static source reports `zsync-sha1`, or `size` after a control
+file with no `SHA-1:` line was read, and a `.zsync` control file without
+a `SHA-1:` line stays refused even when `allow_unverified` is set. The
+FTP updater is **not ported** (P2).
 
 ### `--fetch-updates [--json]`
 
@@ -1183,8 +1200,11 @@ ignored token.
     made for sizes.
   - *Plain static URLs, GitLab, Codeberg, Forgejo* — these sources
     expose no digest metadata, so installation **refuses outright**
-    (no download is attempted). The tri-state availability checks stay
-    fully informative; only installation fails closed.
+    (no download is attempted), unless a static source carries
+    `allow_unverified = true`, when the artifact is installed after the
+    reduced policy's magic-byte and advertised-size checks (GitLab,
+    Codeberg and Forgejo still refuse). The tri-state availability
+    checks stay fully informative; only installation fails closed.
   A verification failure raises an error and the partial artifact is
   removed.
 - **Private state and locks** — plugin-wide installs and explicit desktop
@@ -1427,13 +1447,14 @@ Every publisher is reached through one module with two halves:
 
 | policy | used by | rule |
 |---|---|---|
-| `strict` | every `--update`, the background job, a GitHub URL pasted into `--integrate` | A digest must exist. A source that cannot prove its artifact is refused **before any byte is downloaded** |
+| `strict` | every `--update`, the background job, a GitHub URL pasted into `--integrate` | A digest must exist. A source that cannot prove its artifact is refused **before any byte is downloaded**, unless that app's `StaticFileUpdater` source carries the optional key `allow_unverified = true` (per-app opt-in) |
 | `reduced` | a non-GitHub URL pasted into `--integrate` (a release the user already vouched for) | The artifact may arrive without a publisher digest; the AppImage magic bytes and, when advertised, the exact byte size are checked instead |
 
 An unknown policy is an error, never a silent fallback to a permissive one.
-Reduced exists only for the pasted-URL path: nothing in `--update`,
-`--async` or the periodic sweep ever fetches unverified bytes, and GitHub
-assets demand their `sha256` digest under **both** policies. The preview's
+Reduced is used by the pasted-URL path and by a plain static source the
+user opted in for that app; nothing else in `--update`, `--async` or the
+periodic sweep fetches unverified bytes, and GitHub assets demand their
+`sha256` digest under **both** policies. The preview's
 destination block (name, version, icon, install path) comes from the
 install plan, so a preview cannot promise a different file than the install
 would write.

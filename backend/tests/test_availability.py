@@ -126,13 +126,14 @@ class LoopbackCliTestCase(FakeXDGTestCase):
 class AvailabilityCliTests(LoopbackCliTestCase):
     """The document a listing produces, against a loopback server."""
 
-    def _app_with_source(self, routes, url_path='/f.appimage'):
+    def _app_with_source(self, routes, url_path='/f.appimage', config=None):
         self.install_fake_app()
         server = FixtureHTTPServer(routes)
         self.addCleanup(server.close)
         el = appimage_provider.list_installed()[0]
-        Config.set_app_update_config(el, 'StaticFileUpdater',
-                                     {'url': server.url(url_path)})
+        Config.set_app_update_config(
+            el, 'StaticFileUpdater',
+            {'url': server.url(url_path), **(config or {})})
         return el, server
 
     def test_a_plain_static_source_is_listed_as_not_installable(self):
@@ -143,6 +144,16 @@ class AvailabilityCliTests(LoopbackCliTestCase):
         app = json.loads(out)['updates'][0]
         self.assertEqual(app['verification'], 'none')
         self.assertIs(app['installable'], False)
+
+    def test_an_opted_in_static_source_is_listed_as_installable(self):
+        self._app_with_source({'/f.appimage': (200, {}, b'B' * 5000)},
+                              config={'allow_unverified': 'true'})
+        with mock.patch.object(net, 'check_internet', return_value=True):
+            out, err, code = self.run_cmd(cmd_list_updates, ['--json'])
+        self.assertEqual(code, 0, err)
+        app = json.loads(out)['updates'][0]
+        self.assertEqual(app['verification'], 'size')
+        self.assertIs(app['installable'], True)
 
     def test_a_listing_without_a_check_reports_no_verdict(self):
         self.install_fake_app()

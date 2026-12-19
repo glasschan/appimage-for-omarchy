@@ -4,6 +4,22 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### Unreleased
+
+- **Per-app opt-in for unverified static URL updates.** A plain
+  `StaticFileUpdater` source is check-only by default; setting the
+  optional `allow_unverified` key on that app lets `--update`, `--async`
+  and Update all install under the reduced assurance (HTTPS, AppImage
+  magic bytes, advertised size) and reports `verification: "size"`,
+  `installable: true` with an "unverified" tag. Digest-backed sources are
+  unchanged.
+- **"Update available" for versionless pending releases.** A plain static
+  source names no version, so the row now says "update available" next to
+  the "unverified" tag instead of only the tag.
+- **Readable modal consent cards.** The Update-all and force-quit cards
+  now sit on an opaque popup surface with an urgent tint, so the app list
+  no longer bleeds through their text.
+
 ### 0.15.1
 
 - **Allow large SquashFS AppImages via in-memory metadata.** Legitimate

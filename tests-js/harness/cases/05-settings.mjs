@@ -32,7 +32,7 @@ export function run() {
 
   // ---- F9: update-source manager metadata (settings UI contract) -----------------
   const expectedManagerKeys = {
-    StaticFileUpdater: ["url"],
+    StaticFileUpdater: ["url", "allow_unverified"],
     GithubUpdater: ["repo", "repo_filename", "allow_prereleases"],
     GitlabUpdater: ["repo_url", "repo_filename"],
     CodebergUpdater: ["repo", "repo_filename", "allow_prereleases"],
@@ -50,6 +50,7 @@ export function run() {
   check("managersByName", byName.GithubUpdater.fields.length === 3
     && byName.StaticFileUpdater.fields[0].key === "url")
   check("fieldLabel", Model.fieldLabel("allow_prereleases") === "Allow prereleases"
+    && Model.fieldLabel("allow_unverified") === "Allow unverified updates"
     && Model.fieldLabel("mystery_key") === "mystery_key")
 
   // ---- M2: --update / --set-update-source outcomes -------------------------------

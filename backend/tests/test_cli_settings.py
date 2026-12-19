@@ -10,8 +10,14 @@
 import json
 import os
 from pathlib import Path
+from unittest import mock
 
-from helpers import FakeXDGTestCase
+from cli_support import InProcessCliMixin
+from helpers import FakeXDGTestCase, FixtureHTTPServer
+
+from omarchy_appimage import net
+from omarchy_appimage.commands.listing import cmd_list_installed
+from omarchy_appimage.commands.settings import cmd_set_update_source
 
 
 class SettingsCliTests(FakeXDGTestCase):
@@ -247,3 +253,51 @@ class SetUpdateSourceCliTests(FakeXDGTestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload['result'], 'error')
         self.assertIn('ghost', payload['error'])
+
+    def test_opt_in_bad_bool_exit_2(self):
+        result = self.run_cli('--set-update-source', 'fakeapp',
+                              '--manager', 'StaticFileUpdater',
+                              'url=https://x/f.appimage',
+                              'allow_unverified=maybe', '--json')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('boolean', json.loads(result.stdout)['error'])
+
+
+class SetUpdateSourceOptInTests(InProcessCliMixin, FakeXDGTestCase):
+    def setUp(self):
+        super().setUp()
+        seam = mock.patch.object(net, '_ALLOW_LOCAL_FOR_TESTS', True)
+        seam.start()
+        self.addCleanup(seam.stop)
+        self.install_fake_app()
+        self.server = FixtureHTTPServer(
+            {'/f.appimage': (200, {}, b'B' * 5000)})
+        self.addCleanup(self.server.close)
+
+    def _set(self, *extra):
+        return self.run_cmd(
+            cmd_set_update_source,
+            ['fakeapp', '--manager', 'StaticFileUpdater',
+             'url=' + self.server.url('/f.appimage'), *extra, '--json'])
+
+    def test_opt_in_key_is_optional_and_stored_when_given(self):
+        out, err, code = self._set('allow_unverified=true')
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertIs(payload['config']['allow_unverified'], True)
+        self.assertEqual(payload['config']['url'],
+                         self.server.url('/f.appimage'))
+
+        out, err, code = self._set()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['config'],
+                         {'url': self.server.url('/f.appimage')})
+
+    def test_refresh_verdict_after_set_reports_pending_installable(self):
+        out, err, code = self._set('allow_unverified=true')
+        self.assertEqual(code, 0, err)
+        out, err, code = self.run_cmd(cmd_list_installed, ['--json'])
+        self.assertEqual(code, 0, err)
+        app = json.loads(out)['installed'][0]
+        self.assertIs(app['pending_update'], True)
+        self.assertIs(app['pending_installable'], True)

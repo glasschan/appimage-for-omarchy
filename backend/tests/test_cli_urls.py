@@ -416,6 +416,7 @@ class UrlMultiSourceIntegrateTests(InProcessCliMixin, FakeXDGTestCase):
         cfg = self._installed_config()
         self.assertEqual(cfg['manager'], 'StaticFileUpdater')
         self.assertEqual(cfg['url'], self.STATIC_URL)
+        self.assertNotIn('allow_unverified', cfg)
 
     def test_existing_source_is_not_overwritten(self):
         # first integrate records a static source; drop the managed file

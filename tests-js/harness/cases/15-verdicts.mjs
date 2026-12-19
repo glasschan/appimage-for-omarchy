@@ -215,6 +215,42 @@ export function run() {
       Model.rowStatusMeta(Model.findItem("pending.desktop"), "")
         .map((s) => s.text).includes(Model.strings.cannotVerify))
 
+    // An opted-in plain static source reports verification "size": the
+    // row keeps its pending release and carries the unverified tag.
+    const optedIn = pendingListing({ pending_update: true,
+      pending_version: "v2.0", pending_installable: true,
+      verification: "size" })
+    Model.setItems([optedIn])
+    const optedInSegs = Model.rowStatusMeta(
+      Model.findItem("pending.desktop"), "").map((s) => s.text)
+    check("#50 an opted-in size verdict is tagged unverified",
+      optedInSegs.includes(Model.strings.unverified), optedInSegs.join("|"))
+    check("#50 an opted-in size verdict keeps the pending release",
+      optedInSegs.some((t) => t.indexOf("available") !== -1), optedInSegs.join("|"))
+    check("#50 an opted-in size verdict counts as an update",
+      Model.updateCount() === 1)
+    check("#50 an opted-in size verdict is accepted by the batch helper",
+      Model.pendingUpdateIds().includes("pending.desktop"),
+      Model.pendingUpdateIds().join(","))
+
+    // A plain static URL names no version: the row still says an update is
+    // available, alongside the unverified tag.
+    const versionlessOptedIn = pendingListing({ pending_update: true,
+      pending_version: null, pending_installable: true,
+      verification: "size" })
+    Model.setItems([versionlessOptedIn])
+    const versionlessSegs = Model.rowStatusMeta(
+      Model.findItem("pending.desktop"), "").map((s) => s.text)
+    check("#50 a versionless opted-in verdict still says update available",
+      versionlessSegs.includes(Model.strings.updateAvailableNoVersion),
+      versionlessSegs.join("|"))
+    check("#50 a versionless opted-in verdict carries the unverified tag",
+      versionlessSegs.includes(Model.strings.unverified),
+      versionlessSegs.join("|"))
+    check("#50 a versionless opted-in verdict counts as an update",
+      Model.updateCount() === 1
+      && Model.pendingUpdateIds().includes("pending.desktop"))
+
     // The batch helper: the ids the backend would accept.
     Model.setItems([pending, refused])
     check("#52 the batch helper returns the acceptable ids",

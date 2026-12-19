@@ -10,7 +10,8 @@ import sys
 from .. import constants, settings
 from ..ini_config import Config
 from .. import pick_file
-from ..updaters import UpdateError, UpdateManagerChecker
+from ..updaters import (StaticFileUpdater, UpdateError,
+                        UpdateManagerChecker)
 from .envelope import (EXIT_ERROR, EXIT_OK, OperationError, UsageError,
                        _make_app_json, _print_json, _print_table,
                        _reject_unknown_options, _remove_flag_value,
@@ -63,6 +64,7 @@ def cmd_set_update_source(args: list) -> int:
 
     if do_unset:
         Config.delete_app_update_config(el)
+        from . import checks; checks.refresh_verdict(el)
         if json_output:
             _print_json({
                 'schema_version': constants.JSON_SCHEMA_VERSION,
@@ -95,13 +97,20 @@ def cmd_set_update_source(args: list) -> int:
             raise UsageError(f'duplicate key: {key}')
         data[key] = value
 
-    if set(data.keys()) != set(template.keys()):
+    optional = ({StaticFileUpdater.OPT_KEY} if model is StaticFileUpdater
+                else set())
+    given = set(data)
+    required = set(template)
+    if given - (required | optional) or required - given:
         raise UsageError('Missing or invalid update configuration, required '
-                         'keys: ' + ', '.join(template.keys()))
+                         'keys: ' + ', '.join(template))
 
     for key, default in template.items():
         if isinstance(default, bool):
             data[key] = _parse_bool_word(data[key], key)
+    if StaticFileUpdater.OPT_KEY in data:
+        data[StaticFileUpdater.OPT_KEY] = _parse_bool_word(
+            data[StaticFileUpdater.OPT_KEY], StaticFileUpdater.OPT_KEY)
 
     try:
         manager.validate_config(data)
@@ -109,6 +118,7 @@ def cmd_set_update_source(args: list) -> int:
         raise UsageError(str(e))
 
     Config.set_app_update_config(el, manager.name, data)
+    from . import checks; checks.refresh_verdict(el)
 
     if json_output:
         _print_json({

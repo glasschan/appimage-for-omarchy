@@ -52,7 +52,10 @@ BorderSurface {
   width: parent.width
   visible: forceQuitId !== ""
   implicitHeight: visible ? forceQuitCol.implicitHeight + Style.spacing.sm * 2 : 0
-  color: Util.alpha(urgent, 0.09)
+  // Opaque surface (the panel's popup background tinted urgent): this card is
+  // shown in the modal scrim over the app list, so a transparent tint would
+  // let the rows underneath bleed through the text.
+  color: Util.mix(Color.popups.background, urgent, 0.10)
   borderSpec: Border.flat(Util.alpha(urgent, 0.45), Math.max(1, Style.normalBorderWidth))
   radius: Style.cornerRadius
 

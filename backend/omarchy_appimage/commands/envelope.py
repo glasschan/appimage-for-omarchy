@@ -170,7 +170,10 @@ def _installable_of(manager):
     verdict = manager.installable()
     if verdict is None:
         return None
-    return bool(verdict) and _verification_of(manager) in DIGEST_VERIFICATIONS
+    if bool(verdict) and _verification_of(manager) in DIGEST_VERIFICATIONS:
+        return True
+    return bool(verdict) and bool(getattr(manager, 'allow_opted_in',
+                                         lambda: False)())
 
 
 def _reject_unknown_options(args: list, allowed: set):

@@ -168,6 +168,35 @@ def _merge_updates_state(state: dict, outcomes: list,
     return remembered
 
 
+def refresh_verdict(el) -> None:
+    """Re-check ONE app after its source was saved/unset and merge its
+    verdict into the record (the sweep's merge rule). Best effort: a
+    failure is logged and the stored entry is kept."""
+    key = _updates_state_key(el)
+    try:
+        manager = UpdateManagerChecker.check_url_for_app(el)
+        if manager is None:
+            outcome = 'current'
+        else:
+            status = manager.is_update_available()
+            if status is True:
+                manager.checked = True
+                outcome = 'update'
+            elif status is False and _source_was_consulted(manager):
+                outcome = 'current'
+            else:
+                outcome = 'unknown'
+        with settings.updates_state_transaction():
+            state = settings.load_updates_state()
+            if outcome == 'update':
+                state[key] = _update_state_entry(manager)
+            elif outcome == 'current':
+                state.pop(key, None)
+            _save_updates_state(state)
+    except Exception as e:
+        logging.warning('post-save verdict refresh failed: %s', e)
+
+
 def _save_updates_state(state: dict) -> bool:
     """Write the update record. Never fatal: a failed write is logged and
     the caller decides what a stale record means (a sweep still exits 0)."""
