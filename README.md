@@ -4,129 +4,114 @@
 
 [![CI](https://github.com/glasschan/appimage-for-omarchy/actions/workflows/ci.yml/badge.svg)](https://github.com/glasschan/appimage-for-omarchy/actions/workflows/ci.yml)
 
-Manage AppImages from the Omarchy bar: integrate new ones into your app
-menu — from a local file (through a Browse dialog, a pasted path, or a
-drag-and-drop) or straight from a release URL — see what is
-installed (and running), launch, update, and remove them — all in a
-native Quickshell panel. No daemon, no extra runtime: the
-panel is plain QML and the backend is a Python-stdlib CLI that runs only
-when an action needs it.
+An [Omarchy](https://omarchy.org) plugin that keeps all your AppImages behind
+one bar button. Add an AppImage and it shows up in your app menu with an icon.
+From the same panel you can launch it, update it, or remove it.
 
-Backend logic is derived from
-[GearLever](https://github.com/mijorus/gearlever) (GPL-3.0, mijorus), so
-this plugin is licensed under **GPL-3.0** as well — see [LICENSE](LICENSE)
-and [NOTICE](NOTICE) for provenance.
-UI icons are from [tabler-icons](https://github.com/tabler/tabler-icons)
-(MIT, Paweł Kuna) — see [icons/LICENSE-TABLER.md](icons/LICENSE-TABLER.md).
-
-The panel header is a row of icon-only buttons with tooltips —
-Integrate, Refresh, Check updates, Pin, Settings. Pin toggles the panel
-between the full-screen overlay and a compact floating window
-(session-only, never persisted). When updates are pending, the bar
-badge turns urgent and counts them.
-
-Errors are never silent: a hung backend or invalid JSON surfaces as a
-dismissible banner in the panel, and a missing `python3` swaps the panel
-body for an authorized-install card (see *Install → Python dependency*).
-A launch that never comes up — checked against the process list
-shortly after the click, since a spawn either starts or dies within
-moments — raises its own banner; when the backend's best-effort probe
-reports the fuse2 runtime library (`libfuse.so.2`) missing, that banner adds
-one text-only line naming it as the most common cause. No command, no
-button: the hint names the library and nothing more, and a `present` or
-`unknown` probe never adds it. An unpinned launch closes the panel, so
-nothing can observe the launch afterwards and no failure is claimed.
-Status messages auto-clear after 5 s; errors stay until dismissed. A
-backend call that overruns its watchdog reports a timeout — never a
-misleading "python3 missing" hint. A python3 probe that times out or
-exits unexpectedly is classified as unknown, never missing, so it cannot
-open the install card or start an install; the panel stays usable and
-re-probes when reopened.
-
-## Requirements
-
-- `python3` (Python 3.11+, the backend is standard-library only) — present
-  on a normal Omarchy install. If it is missing, the panel offers a one-click,
-  terminal-authorized install (see below); nothing is ever installed
-  without that explicit okay.
-- `notify-send` (libnotify) for the background-check desktop notification —
-  present on Omarchy; a missing binary just means no notification, never
-  a failure.
-- `fuse2` (the `libfuse.so.2` shared library) to *launch* type-2
-  AppImages — some systems ship without it. Managing AppImages never
-  needs it: the backend reads metadata without executing anything. The
-  installed listing carries a best-effort probe (`present` / `missing` /
-  `unknown`); a launch failure while the probe says `missing` names the
-  library in the banner as the most common cause — a text-only hint,
-  never an install action.
-- Nothing else is required: `unsquashfs`/`bsdtar` (optional fallbacks for
-  exotic squashfs compressions), `zstd` (zstd AppImages on Python < 3.14),
-  `ps` and `update-desktop-database` are best-effort and their absence is
-  never an error (see [backend/CONTRACT.md](backend/CONTRACT.md)). The
-  AppImage is never executed to read its metadata.
-- AppImage detection accepts the type-1/type-2 magic bytes; magicless
-  type-2 builds (modern images that omit the optional `AI\x02` magic) are
-  still detected via the ELF header plus a squashfs magic or a DwarFS
-  v1/v2 header at the section-header-table offset. DwarFS-payload
-  AppImages can be updated in place when already integrated; their
-  metadata is not readable, so integrating a new DwarFS image still
-  fails without executing it.
-
-Security posture (marketplace security-review tag v0.4.2, a historical
-tag — not the plugin version): all
-backend egress is https-only with an SSRF guard (public addresses only,
-DNS-rebinding-safe dialing, validated redirects), hard byte caps and
-absolute whole-operation deadlines on responses; downloaded updates are
-installed only after verification against a mandatory cryptographic
-digest (GitHub sha256 asset digest, zsync SHA-1 control-file line) —
-sources that expose no digest refuse to *update*, and the panel says so
-before you press the button (`verification` / `installable` per app, a
-`cannot verify` row state, no update badge or action); an AppImage
-integrated directly from a URL is the one exception (reduced assurance:
-AppImage magic bytes + advertised size); the trust boundaries
-cannot be disabled from the environment; installs are atomic (a planted
-symlink at a destination is replaced, not written through), uninstalls
-only remove paths provably bound to the app, extraction is quota-limited
-and symlink-contained, and subprocess output is size-capped on the
-producer side. Details in
-[backend/CONTRACT.md](backend/CONTRACT.md) ("Security model").
+There is no daemon: the panel is plain QML, and the Python backend runs only
+when it is needed — when you press something, or when it checks for updates
+in the background.
 
 ## Install
-
-Everything happens through Omarchy itself — the plugin ships no install
-scripts and has no manual setup steps:
 
 ```sh
 omarchy plugin add https://github.com/glasschan/appimage-for-omarchy --enable
 ```
 
-Update and removal go through the shell too:
+Later on:
 
 ```sh
-omarchy plugin update io.github.glasschan.appimage   # then: omarchy restart shell
+omarchy plugin update io.github.glasschan.appimage
+omarchy restart shell   # after an update
 omarchy plugin remove io.github.glasschan.appimage
 ```
 
-### Python dependency (authorized in the panel)
+## Using it
 
-The backend needs `python3` — standard library only, no pip packages. On
-the rare Omarchy install without it, the panel detects that, and its body
-is replaced by an explanation plus an **Install Python** button. Pressing
-the button is the authorization: it opens a visible floating Omarchy
-terminal that shows the Omarchy logo and then runs the exact command
-(`/usr/bin/omarchy pkg add python`) — the command line itself is not
-echoed, but the install (and any `sudo` prompt) is on screen, and you
-can cancel it like any terminal install.
-The command is a fixed string (your `XDG_RUNTIME_DIR` is never spliced
-into it), and the install is refused up front unless that directory is an
-absolute, owner-only (0700) directory owned by you. The panel polls the
-outcome and picks up automatically: success loads your AppImages, a
-cancel or failure says so. A probe that times out or exits unexpectedly
-is classified as unknown, never missing, so it cannot open the install
-card or start an install; the panel stays usable and re-probes when
-reopened.
+Click the bar button to open the panel. The header is a row of icon buttons
+with tooltips: **Integrate**, **Refresh**, **Check updates**, **Update all**,
+**Pin**, and **Settings**.
 
-For development, validate and load straight from a checkout:
+### Add an AppImage
+
+Any of these gets you to the same place:
+
+- drag a file onto the bar icon or onto the panel
+- paste a path, or a release URL (GitHub, GitLab, Codeberg, Forgejo, or a
+  plain download link)
+- pick one from `~/Downloads`, or press **Browse…**
+
+You always get a preview first: the app's name and version, where it will be
+installed, and how the download will be checked. **Confirm** installs it,
+**Esc** backs out. Nothing is downloaded or installed before that.
+
+### Launch, update, remove
+
+- **Launch** starts the app from its row. A row shows a dot while the app is
+  running.
+- **Update** replaces an app with the newest release. If the app is running,
+  you're asked before it gets closed. Downloads keep going if you close the
+  panel, and an interrupted one can be retried.
+- **Remove** (press twice) sends the AppImage, its menu entry and its icon to
+  the trash — and touches nothing else. If the trash took them, an **Undo**
+  button puts them back.
+
+Updates are checked on a schedule and announced with a desktop notification;
+the bar badge counts what's waiting. **Update all** does the lot after one
+confirmation.
+
+### Update sources
+
+When you add an app from a URL, the plugin works out where its updates come
+from. You can change that per app in the panel — for example to follow a
+different release file, or to point an app you added from a local file at its
+releases page.
+
+### Pin and settings
+
+**Pin** keeps the panel open as a small floating window instead of a
+full-screen overlay (this session only — it doesn't persist). **Settings**
+controls whether and how often updates are checked.
+
+## Requirements
+
+- **python3 3.11+.** The backend uses only the standard library, so there is
+  nothing to `pip install`. If python3 is missing, the panel says so and
+  offers an **Install Python** button that opens a terminal running
+  `omarchy pkg add python` — nothing happens until you press it.
+- **fuse2** (`libfuse.so.2`), to *run* type-2 AppImages. Some systems don't
+  ship it. Adding, listing, updating and removing don't need it, and if a
+  launch fails while it's missing, the error names it as the likely cause.
+- `notify-send` for the update notifications. Without it everything still
+  works, you just don't get the pop-up.
+
+The AppImage is never run to read its name, version or icon.
+
+## How it stays safe
+
+- Downloads are https-only, go to public addresses only, and have size and
+  time limits.
+- An update is installed only if it matches a checksum published by the
+  source. If the source publishes none, the app is marked **cannot verify**
+  and no update is offered for it.
+- The one exception: adding an app straight from a URL with no checksum. The
+  file must at least look like an AppImage and be the size the server
+  promised — and the preview tells you so before you confirm.
+- Installs are all-or-nothing, and removing an app only touches files that
+  belong to it.
+
+The full rules are in [backend/CONTRACT.md](backend/CONTRACT.md).
+
+## Good to know
+
+- AppImages that use DwarFS can be updated once they're added, but a new one
+  can't be added: its details can't be read without running it.
+- Settings and per-app update sources live in
+  `~/.config/io.github.glasschan.appimage/` (`settings.json`, `apps.ini`).
+
+## Development
+
+Load it straight from a checkout:
 
 ```sh
 omarchy plugin validate "$PWD"
@@ -134,284 +119,33 @@ omarchy plugin enable io.github.glasschan.appimage
 omarchy restart shell
 ```
 
-Then click the bar button, or:
+Checks:
 
 ```sh
-omarchy-shell shell summon io.github.glasschan.appimage '{}'
+bash scripts/ci/security-gates.sh      # backend rules (also runs in CI)
+bash scripts/ci/qml-property-gate.sh   # every property we assign is declared
+bash scripts/ci/qml-compile-check.sh   # every QML entry point compiles
 ```
 
-### Development checks
+The last two catch a nasty one: assigning a property a QML type doesn't
+declare is a compile error, so the whole panel fails to load — and the shell
+swallows the error, leaving you with a bar button that does nothing.
+The compile check needs Quickshell; without it, it skips.
 
-```sh
-bash scripts/ci/security-gates.sh      # backend invariant greps (CI + release)
-bash scripts/ci/qml-property-gate.sh    # local QML components expose every property we assign
-bash scripts/ci/qml-compile-check.sh    # compile every QML entry point (needs quickshell)
-```
+The panel talks to `backend/main.py` over a JSON contract; every command
+and its output is documented in [backend/CONTRACT.md](backend/CONTRACT.md).
 
-The last two guard a silent failure mode: assigning a QML property a type
-does not declare is a **compile error**, so the whole panel fails to load —
-and the shell swallows the load error, leaving a bar button that does
-nothing when pressed. `qml-compile-check.sh` needs Quickshell (it skips
-without it); `qml-property-gate.sh` is dependency-free and runs in CI.
+## Releases
 
-## Backend CLI
+The version lives in `manifest.json`, and that is the only place to bump
+it. Push a tag `v<version>` and the release workflow checks it against the
+manifest, runs the tests, and publishes a zip on the
+[Releases](https://github.com/glasschan/appimage-for-omarchy/releases) page.
+The history is in [CHANGELOG.md](CHANGELOG.md).
 
-The QML layer talks to `backend/main.py` over a stable JSON contract
-(see [backend/CONTRACT.md](backend/CONTRACT.md)):
+## License
 
-```sh
-python3 backend/main.py --list-installed --json
-python3 backend/main.py --repair-entries --json
-python3 backend/main.py --integrate /path/to/App.AppImage --yes --json
-python3 backend/main.py --integrate https://github.com/<owner>/<repo>/releases/download/<tag>/<file> --yes --json
-python3 backend/main.py --preview-integrate /path/to/App.AppImage --json
-python3 backend/main.py --pick-file --json
-python3 backend/main.py --remove <desktop-id> --yes --json
-python3 backend/main.py --list-updates --json
-python3 backend/main.py --update <desktop-id> --yes --json
-python3 backend/main.py --update <desktop-id> --yes --json --async
-python3 backend/main.py --set-update-source <desktop-id> --manager StaticFileUpdater url=https://example.com/app.AppImage --json
-python3 backend/main.py --get-update-source <desktop-id> --json
-python3 backend/main.py --list-update-managers --json
-python3 backend/main.py --fetch-updates --json
-python3 backend/main.py --settings --json
-python3 backend/main.py --set-setting update_check_interval_minutes=120 --json
-```
-
-With `--json`, stdout is exactly one JSON document (logging goes to
-stderr); `--json` requires `--yes` for integrate/remove/update.
-`--get-update-source` reads a configured source back — the configured
-manager + config, or `no-source` — which is what the panel's source
-editor pre-fills from when it opens. `--list-installed` is read-only with
-respect to desktop entries and `apps.ini`; `--repair-entries` runs those
-repairs explicitly, and the background service calls it once at shell
-startup.
-
-### Integrate picker
-
-The Integrate card takes a pasted path or release URL, quick-picks from
-`~/Downloads`, or a **Browse…** button. Browse runs `--pick-file`: the
-backend opens a native single-file, AppImage-filtered dialog — the
-desktop portal first, `zenity` as the fallback — orchestrating it as an
-isolated child process under one absolute 600 s whole-operation
-deadline, so a crashed or hung dialog can never take the panel down.
-A picked file fills the panel's path field ready to integrate; the fill
-itself integrates nothing (and dismisses any preview of a different
-path) — the next Enter or **Integrate** press runs the preview flow
-below. A cancel is a quiet notice; a missing file chooser reports itself
-and the paste-a-path flow keeps working exactly as before. Timeout and
-dialog failures surface as dismissible banners. The result documents
-(`picked` / `cancelled` / `unavailable`, typed `timeout` /
-`backend-failed` / `not-local` errors) are mapped defensively and
-pinned by `tests-js/parse-harness.mjs`.
-
-### Drop to integrate
-
-Dragging an AppImage file from a file manager onto the bar icon or onto
-the panel window opens the Integrate picker with that file already
-filled in and its preview card showing — the same confirm-before-install
-flow as every other route, so a drop never installs anything by itself.
-Only local AppImage files are accepted (a dragged web address is not a
-drop here); a selection without an AppImage reports itself as a status,
-and a multi-file drop uses the first AppImage and says how many others
-were ignored. Hovering a drag over either surface highlights it — the
-panel shows a veil with a "Drop to integrate" chip, the bar icon tints
-with the theme accent.
-
-### Integrate: preview before install
-
-The panel's Integrate picker is not a one-press commit. Every route into
-it — a typed or pasted path/URL (Enter), the picker's **Integrate**
-button, a Downloads quick-pick, or a dropped file — first shows a
-**preview card** built
-by the offline `--preview-integrate` verb: the app name and version read
-from the file itself (URL sources show "unknown until download" — the
-preview fetches nothing), the destination path, and how the artifact
-will be verified at integrate time. A source that publishes no digest
-says so up front with a prominent **will install with reduced
-assurance** line — before anything is downloaded; an already-integrated
-file shows a notice that confirming changes nothing, and a same-app
-version conflict says integrate keeps both.
-
-**Confirm** (Enter or the button) then runs the real integrate command —
-which re-classifies and re-verifies from scratch, so a file that changed
-between preview and confirm is still caught. **Esc** (or Cancel) goes
-back to the picker with zero side effects. When the preview itself
-fails (bad path, non-AppImage file), the panel shows the error banner
-and the picker stays usable.
-
-The preview is advisory: it makes no network requests, never executes
-the AppImage, and installs nothing on its own.
-
-### Install from a URL
-
-`--integrate` also takes an https URL — the panel's Integrate field takes
-the same value, so you can paste a link instead of a path. The URL is
-classified (first match wins) and routed to a download/verify path:
-
-- **GitHub release download URL** → the asset's `sha256` digest from the
-  GitHub API is required and verified before install;
-- any URL ending in **`.zsync`** → the control file's `SHA-1` line is
-  verified when present;
-- **GitLab / Codeberg / Forgejo release URL** → the release is looked up
-  through the host's API; a failed lookup, or a malformed release tag or
-  filename, refuses the install (fail closed) instead of silently
-  downgrading to an unverified static download;
-- anything else → the URL is downloaded and installed as a static source.
-
-Hosts are normalized before classification (case, trailing dot, explicit
-default port); URLs with userinfo, a non-default port, or a malformed
-known-provider release path are refused.
-
-When the source publishes no digest, the artifact is accepted with reduced
-assurance — it must pass the AppImage magic-byte check and match the
-advertised size (release-API size or Content-Length) — and a warning is
-logged. `--update` never relaxes in this way.
-
-After a successful install the matching update source is auto-configured
-from the URL (GitHub / static / GitLab / Codeberg / Forgejo), unless you
-already chose one — a manual `--set-update-source` always wins.
-
-### Update sources
-
-Every app's update source is resolved locally, before any network access:
-a custom source from `apps.ini` wins, otherwise the AppImage's embedded
-`.upd_info` ELF section is routed (`gh-releases-zsync|…` → GitHub,
-`zsync|<url>` → static file; anything else → no source). The five managers
-and the `key=value` config keys each accepts:
-
-| Manager | Source | Config keys |
-|---|---|---|
-| `StaticFileUpdater` | Static URL | `url` |
-| `GithubUpdater` | GitHub releases | `repo`, `repo_filename`, `allow_prereleases` |
-| `GitlabUpdater` | GitLab releases | `repo_url`, `repo_filename` |
-| `CodebergUpdater` | Codeberg releases | `repo`, `repo_filename`, `allow_prereleases` |
-| `ForgejoUpdater` | Forgejo releases | `repo_url`, `repo_filename`, `allow_prereleases` |
-
-The panel's source editors pre-fill from the stored config when opened
-(read back via `--get-update-source`). `repo_filename` is a glob matched
-against the release asset's full name — it must match the asset name
-exactly, including dots vs spaces (e.g. `Simplexity.AI-*.AppImage`),
-not just a substring; when several assets match, the local architecture
-is preferred.
-
-A static source is installable only when it points at a `.zsync` control
-file that publishes a `SHA-1:` line; a control file without one reports
-`verification: "size"` and is not installable, and a plain static URL
-reports `verification: "none"` (check-only — it can report that a release
-changed, but strict `--update` refuses to install it because there is no
-publisher digest to verify).
-
-Per-app sources live in
-`$XDG_CONFIG_HOME/io.github.glasschan.appimage/apps.ini` (GearLever-
-compatible INI); global settings in `…/settings.json` —
-`update_check_enabled`, `update_check_interval_minutes` (minimum 15) and
-`update_check_delay_minutes`, all writable via `--set-setting`.
-
-### Updating
-
-**Check updates** sweeps every configured source and marks each row with
-a pending release; the row's Update button starts the update as a
-**detached background job** (the `--update --async` form above) — the
-panel stays responsive, several apps
-can update at once, and a running job never blocks anything else. At shell
-startup the background service runs `--repair-entries` once to restore
-plugin-owned clobbered desktop entries and entry points left pointing at a
-moved plugin directory; the periodic listing never rewrites them. A row
-shows its version (with the running dot) on one line and its update
-status on the next: the pending release, `cannot verify` for a source
-that cannot prove its artifact, or the live job progress. That pending
-state comes from the last real check and is remembered — every listing
-re-reads the backend's durable record — so it does not appear and vanish
-as the panel refreshes, and it goes away when the update is applied.
-While a job runs, its row shows live progress (percent, plus a byte pair
-when the source declares a real download size). A job's state lives in a
-small document on disk (`$XDG_STATE_HOME/io.github.glasschan.appimage/
-jobs/`), so closing the panel — or restarting the shell mid-download —
-loses nothing: reopening shows the job still running, and a job whose
-updater died (or whose heartbeat went quiet) shows an interrupted notice
-with the Update button ready to retry. Outcomes show in the panel as
-they finish, and the background checker announces new updates and
-outcomes with desktop notifications. A janitor sweep expires settled job
-documents (and their logs) after 24 h. While a row's job is still
-running its Remove button stays disabled — the job installs over that
-AppImage, so removing it mid-flight would leave the new release with no
-target (the armed "Remove?" confirm honours the same block).
-
-**Update all** is the header's batch action, enabled while any row has a
-pending release the backend would accept. The click opens one consent
-card naming every pending app and how many processes the batch would
-close, and spawns nothing until you accept (`Enter`; `Esc` cancels).
-Accepting starts one background job per app — each with the same per-app
-claim as the row's Update button — so a running app is closed only after
-that confirmation, and an app whose source cannot prove its artifact is
-never offered. The queue lives in the shared engine-wide store and is
-drained by the background service one spawn at a time, so closing the
-panel right after accepting cannot lose the apps still waiting.
-
-A running app is the one exception to that one-click flow: **Update**
-asks first, naming the app and how many processes the confirm will
-close, and spawns nothing until you confirm (`Enter`; `Esc` cancels).
-The panel then starts the job with the `--kill-running` grant: the
-backend closes the app when the job starts — but only when the source
-really has a newer release, never for an update that turns out to be
-`up-to-date` — and again immediately before it replaces the file,
-records the close as `force_quit` in the job document, and the done
-banner says the app was closed. A close that needed `SIGKILL` says
-force-quit instead, and an `error` document carries the same record
-with a banner clause saying the app was closed *before* the update
-failed. From a terminal `--update` asks the same question, while a
-script gets `skipped-running` (its message names `--kill-running`)
-unless it passes the flag itself; `--async` asks too when stdin is a
-terminal, so a background job started by hand is no longer implicitly
-non-interactive. If a target process cannot be closed (its signal is
-refused, or it ignores `SIGTERM` and `SIGKILL`), the job stops with an
-error naming the surviving pid(s) instead of replacing the file behind
-a live app. `--keep-both` never closes anything: it installs a second
-file beside the running one, so `--kill-running` adds nothing there and
-the running guard neither asks nor skips.
-`--force` is the opposite and unchanged: replace the AppImage under the
-running app, closing nothing.
-
-## Plugin layout
-
-```
-manifest.json     Omarchy plugin manifest (bar-widget + panel + service)
-BarWidget.qml     Bar entry: icon + count badge, summons the panel
-Panel.qml         Main panel (list, picker, update rows, settings card, states, Escape via PanelKeyCatcher)
-PanelSettings.qml Settings controller (edit working copies, --settings load, --set-setting save)
-SafeTextField.qml Clipboard-safe text field (permanently readOnly + key-driven editing + bounded fail-closed wl-paste) — every text entry goes through it; mirrors qs.Ui.TextField's `foreground`/`accent` theming
-Service.qml       Background service (scheduled --fetch-updates sweeps, job notifications, startup --repair-entries, durable Update all queue)
-ThemeIcon.qml     Theme-colored tabler icon (runtime currentColor tint, shared lib/ThemeIconCache.js)
-lib/Model.js      Shared state store (items cache, counts, busy flags, JSON mapping)
-lib/Backend.js    Process wrapper for the backend CLI (watchdog, tolerant JSON parse via lib/Parse.js)
-lib/Parse.js      Shared tolerant backend-document parser (progress streams, last-valid document)
-lib/ThemeIconCache.js Engine-wide SVG text and data-URL cache for ThemeIcon.qml
-lib/JobDocs.js    Update-job document reader (parse, classify, adopt — node-tested decision table)
-icons/            Bundled tabler SVGs (cube-unfolded, plus, refresh, trash, player-play, settings, arrow-up, cloud-download, pin; MIT) + LICENSE-TABLER.md
-backend/          Python stdlib CLI (derived from GearLever)
-```
-
-## Releases / versioning
-
-The version lives in `manifest.json`. To cut a release: bump that
-version, commit, then push a tag `v<version>` (bump first, tag second).
-Pushing the tag triggers [.github/workflows/release.yml](.github/workflows/release.yml),
-which verifies the tag matches the manifest version, runs the same tests
-as CI, packages the runtime file set into
-`io.github.glasschan.appimage-<version>.zip` (it unpacks into a folder
-named after the plugin id), and publishes a GitHub Release with
-auto-generated notes. Running the workflow manually (`workflow_dispatch`)
-is a dry run: the zip is uploaded as a build artifact and nothing is
-published.
-
-The released version lives only in `manifest.json`; the backend derives
-`constants.BACKEND_VERSION` from it at runtime (fallback `0.0.0` if the
-manifest cannot be read), and the HTTP `User-Agent` reports that same
-version. Bump `manifest.json` and nothing else; the `v0.4.2` mentioned
-above is the historical marketplace security-review tag, not a plugin
-version.
-
-See [CHANGELOG.md](CHANGELOG.md) for the full release history, or the
-[GitHub Releases](https://github.com/glasschan/appimage-for-omarchy/releases)
-page for the auto-generated release notes.
+GPL-3.0. The backend is derived from
+[GearLever](https://github.com/mijorus/gearlever) (GPL-3.0, mijorus), and the
+icons are from [tabler-icons](https://github.com/tabler/tabler-icons)
+(MIT, Paweł Kuna). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
