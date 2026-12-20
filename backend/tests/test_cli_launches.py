@@ -3,13 +3,18 @@
 #
 # Released under the GNU GPL-3.0 — see the repo's LICENSE for terms.
 
+import io
 import json
 import os
 import stat
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from helpers import FakeXDGTestCase
+
+from omarchy_appimage import cli, launch_watch
 
 APPIMAGE_BYTES = (b'\x7fELF\x02\x01\x01\x00\x41\x49\x02padding')
 
@@ -23,30 +28,62 @@ class LaunchCliTests(FakeXDGTestCase):
         return os.path.join(self.state_home, 'io.github.glasschan.appimage',
                             'dismissed-launches.json')
 
-    def test_scan_launched_json_shape(self):
-        result = self.run_cli('--scan-launched', '--json')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        payload = json.loads(result.stdout)
+    def _run_scan_launched(self, launches, *argv):
+        """Run --scan-launched in-process with a mocked scan result."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(launch_watch, 'scan_launches',
+                               return_value=launches):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(['main.py', '--scan-launched', *argv])
+        return code, out.getvalue(), err.getvalue()
 
-        self.assertEqual(payload['schema_version'], 1)
-        self.assertIsInstance(payload['launches'], list)
-        for entry in payload['launches']:
-            self.assertEqual(set(entry),
-                             {'path', 'name', 'pid', 'started'})
-            self.assertIsInstance(entry['path'], str)
-            self.assertTrue(entry['path'].startswith('/'))
-            self.assertIsInstance(entry['name'], str)
-            self.assertIsInstance(entry['pid'], int)
-            self.assertIsInstance(entry['started'], int)
+    def test_scan_launched_json_shape(self):
+        launches = [
+            {'path': '/opt/Foo.AppImage', 'name': 'Foo.AppImage',
+             'pid': 4242, 'started': 777},
+            {'path': '/opt/Bar.AppImage', 'name': 'Bar.AppImage',
+             'pid': 99, 'started': 123},
+        ]
+        code, out, err = self._run_scan_launched(launches, '--json')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {
+            'schema_version': 1,
+            'launches': [
+                {'path': '/opt/Foo.AppImage', 'name': 'Foo.AppImage',
+                 'pid': 4242, 'started': 777},
+                {'path': '/opt/Bar.AppImage', 'name': 'Bar.AppImage',
+                 'pid': 99, 'started': 123},
+            ],
+        })
 
     def test_scan_launched_plain_text(self):
-        result = self.run_cli('--scan-launched')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for line in result.stdout.splitlines():
-            pid, sep, path = line.partition('\t')
-            self.assertEqual(sep, '\t', line)
-            self.assertTrue(pid.isdigit(), line)
-            self.assertTrue(path.startswith('/'), line)
+        launches = [
+            {'path': '/opt/Foo.AppImage', 'name': 'Foo.AppImage',
+             'pid': 4242, 'started': 777},
+            {'path': '/opt/Bar.AppImage', 'name': 'Bar.AppImage',
+             'pid': 99, 'started': 123},
+        ]
+        code, out, err = self._run_scan_launched(launches)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out,
+                         '4242\t/opt/Foo.AppImage\n'
+                         '99\t/opt/Bar.AppImage\n')
+
+    def test_scan_launched_empty_json(self):
+        code, out, err = self._run_scan_launched([], '--json')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {
+            'schema_version': 1,
+            'launches': [],
+        })
+
+    def test_scan_launched_empty_plain_text(self):
+        code, out, err = self._run_scan_launched([])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, '')
+
+    # (kept below as a real subprocess: unknown-option handling has no
+    # /proc dependency)
 
     def test_scan_launched_unknown_flag_exit_2(self):
         result = self.run_cli('--scan-launched', '--bogus', '--json')
