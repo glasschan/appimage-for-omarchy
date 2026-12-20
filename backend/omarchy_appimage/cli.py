@@ -17,8 +17,8 @@ import os
 import sys
 
 from . import constants, net
-from .commands import (checks, exec_scale, integrate, listing, settings,
-                       update)
+from .commands import (checks, exec_scale, integrate, launches, listing,
+                       settings, update)
 from .commands.envelope import (EXIT_ERROR, EXIT_OK, EXIT_USAGE,
                                 OperationError, UsageError, _print_json)
 from .provider import InternalError
@@ -79,6 +79,10 @@ Commands:
   --fetch-updates          One-shot background update check; sends a
                            desktop notification when something is new
                            (used by the panel's timer service)
+  --scan-launched          List running local AppImages that are not
+                           integrated and not dismissed
+  --dismiss-launch <path>  Dismiss the running AppImage at <path> from
+                           --scan-launched until the file changes
   --pick-file              Open a native single-file, AppImage-filtered
                            file dialog in a child process (desktop portal
                            first, zenity fallback) and print the picked
@@ -137,6 +141,8 @@ COMMANDS = {
     'get-update-source': settings.cmd_get_update_source,
     'list-update-managers': settings.cmd_list_update_managers,
     'fetch-updates': checks.cmd_fetch_updates,
+    'scan-launched': launches.cmd_scan_launched,
+    'dismiss-launch': launches.cmd_dismiss_launch,
     'pick-file': settings.cmd_pick_file,
     'exec-with-scale': exec_scale.cmd_exec_with_scale,
     'settings': settings.cmd_settings,
