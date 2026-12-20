@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Hyprland
 import "lib/Model.js" as Model
 import "lib/Backend.js" as Backend
 import "lib/JobDocs.js" as JobDocs
@@ -48,12 +49,21 @@ Item {
   property var settingsCtx: null
   property var listCtx: null
   property var repairCtx: null
+  property var launchScanCtx: null
 
   // False until the first --settings answer lands; guards the revision
   // subscription so the startup write doesn't double-schedule.
   property bool settingsLoaded: false
   property int seenSettingsRevision: -1
   property var unsubscribe: null
+  // Launched-AppImage detection: zero idle polling. One baseline scan after
+  // settings load, then a debounced one-shot scan on Hyprland openwindow and
+  // on a panel-open revision bump. seenLaunchKeys dedupes by
+  // pid:started:path for the shell session.
+  property var seenLaunchKeys: ({})
+  property bool launchBaselineDone: false
+  property bool launchScanQueued: false
+  property int seenPanelOpenRevision: -1
 
   // Background job adoption. jobsDir mirrors the backend's
   // plugin_state_dir()/jobs layout. jobSurfaced maps desktop id to the
@@ -73,10 +83,85 @@ Item {
 
   function syncFromModel() {
     pumpUpdateAllQueue()
+    var panelRev = Model.state.panelOpenRevision
+    if (panelRev !== root.seenPanelOpenRevision && root.settingsLoaded) {
+      root.seenPanelOpenRevision = panelRev
+      root.scheduleLaunchScan()
+    }
     var revision = Model.state.settingsRevision
     if (revision === root.seenSettingsRevision) return
     root.seenSettingsRevision = revision
     if (root.settingsLoaded) root.reschedule(false)
+  }
+
+  // Called once on each loadSettings branch: a panel opened before settings
+  // finished is folded into the baseline scan rather than lost, and the
+  // baseline scan coalesces with any pending panel-open scan.
+  function afterSettingsLoaded() {
+    var panelRev = Model.state.panelOpenRevision
+    if (panelRev > root.seenPanelOpenRevision) root.seenPanelOpenRevision = panelRev
+    root.scheduleLaunchScan()
+  }
+
+  // Debounced one-shot launch scan trigger: bursts of Hyprland events or a
+  // panel open collapse into a single --scan-launched call.
+  function scheduleLaunchScan() {
+    launchScanDebounce.restart()
+  }
+
+  function requestLaunchScan() {
+    if (backendCommand.length === 0) return
+    if (launchScanCtx) {
+      launchScanQueued = true
+      return
+    }
+    var ctx = Backend.run(launchScanProc, launchScanTimer, backendCommand,
+      ["--scan-launched", "--json"], { timeoutMs: 10000 }, function(result) {
+        launchScanCtx = null
+        handleLaunchScanResult(result)
+        if (root.launchScanQueued) {
+          root.launchScanQueued = false
+          root.requestLaunchScan()
+        }
+      })
+    launchScanCtx = ctx && ctx.active ? ctx : null
+  }
+
+  function handleLaunchScanResult(result) {
+    if (!result.ok) {
+      console.warn("appimage service: scan-launched failed:",
+        result.error, Backend.elide(result.stderr || result.stdout))
+      return
+    }
+    var parsed = Model.parseLaunchScanJson(result.stdout)
+    if (!parsed.ok) {
+      console.warn("appimage service: scan-launched unparsable:", parsed.error)
+      return
+    }
+    var launches = parsed.launches
+    if (!root.launchBaselineDone) {
+      // First success establishes the baseline: AppImages already running
+      // when the shell starts are not news.
+      for (var b = 0; b < launches.length; b++) {
+        var baseKey = Model.launchSeenKey(launches[b])
+        if (baseKey !== "") root.seenLaunchKeys[baseKey] = true
+      }
+      root.launchBaselineDone = true
+      return
+    }
+    for (var i = 0; i < launches.length; i++) {
+      var launch = launches[i]
+      var key = Model.launchSeenKey(launch)
+      if (key === "" || root.seenLaunchKeys[key] === true) continue
+      root.seenLaunchKeys[key] = true
+      var path = String(launch.path || "")
+      if (Model.isLaunchDismissed(path)) continue
+      if (Model.offerLaunch(path, String(launch.name || ""))) {
+        notifyDesktop(Model.strings.notifyLaunchTitle,
+          Model.formatTemplate(Model.strings.notifyLaunchBody,
+            [String(launch.name || "")]))
+      }
+    }
   }
 
   // (Re)arm the single check timer: `first` waits the login delay, every
@@ -119,6 +204,7 @@ Item {
             Model.applySettings(parsed.settings)
             settingsLoaded = true
             reschedule(true)
+            afterSettingsLoaded()
             checkJobs()
             return
           }
@@ -127,6 +213,7 @@ Item {
           result.error, Backend.elide(result.stderr || result.stdout))
         settingsLoaded = true
         reschedule(true)
+        afterSettingsLoaded()
         checkJobs()
       })
     settingsCtx = ctx && ctx.active ? ctx : null
@@ -456,6 +543,8 @@ Item {
     if (unsubscribe) unsubscribe()
     checkTimer.stop()
     notifyTimer.stop()
+    launchScanTimer.stop()
+    launchScanDebounce.stop()
   }
 
   Process {
@@ -636,5 +725,48 @@ Item {
     id: checkTimer
     repeat: false
     onTriggered: root.fetch()
+  }
+
+  // Dedicated one-shot spawn pair for `--scan-launched --json`; never shares
+  // a context with settings, listing, fetch or repair traffic.
+  Process {
+    id: launchScanProc
+    command: []
+    stdout: StdioCollector {
+      id: launchScanStdout
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.launchScanCtx, "stdout", data) }
+    }
+    stderr: StdioCollector {
+      id: launchScanStderr
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.launchScanCtx, "stderr", data) }
+    }
+    onStarted: Backend.markStarted(root.launchScanCtx)
+    onExited: function(exitCode) {
+      Backend.handleExit(root.launchScanCtx, exitCode, launchScanStdout.text, launchScanStderr.text)
+    }
+  }
+
+  Timer {
+    id: launchScanTimer
+    repeat: false
+    onTriggered: Backend.handleTimeout(root.launchScanCtx)
+  }
+
+  // Hyprland creates a window when a user launches an AppImage: debounce and
+  // scan once. Service failures stay silent (warn in the scan handler only).
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      if (event && event.name === "openwindow") root.scheduleLaunchScan()
+    }
+  }
+
+  Timer {
+    id: launchScanDebounce
+    interval: 250
+    repeat: false
+    onTriggered: root.requestLaunchScan()
   }
 }
