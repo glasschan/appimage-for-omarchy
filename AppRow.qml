@@ -7,7 +7,7 @@ import "lib/Model.js" as Model
 // the listing item arrives as `modelData`, every rendered flag is a property,
 // and every action is reported as a signal the panel handles.
 //
-// Row meta prints on two lines, each ONE bounded, elided StyledText from
+// Row meta prints on separate bounded, elided StyledText lines from
 // metaText(). A Row of separate Texts is forbidden here: it has no width bound
 // and would paint over the action buttons.
 //
@@ -387,9 +387,10 @@ Column {
             Model.rowIdentityMeta(rowOuter.modelData))
         }
 
-        // The row's STATUS line: the pending release (or "cannot verify")
-        // and the live job progress, so the update status never reads as part
-        // of the version. One bounded, elided Text like the lines above.
+        // The row's STATUS line: the pending release (or "cannot verify") only,
+        // so the update status never reads as part of the version, and live job
+        // progress stays on its own line. One bounded, elided Text like the
+        // lines above.
         Text {
           width: parent.width
           visible: text !== ""
@@ -398,13 +399,25 @@ Column {
           color: rowOuter.dim
           font.family: rowOuter.fontFamily
           font.pixelSize: Style.font.caption
-          text: rowOuter.metaText(Model.rowStatusMeta(
-            rowOuter.modelData,
-            rowOuter.jobActive ? rowOuter.progressLabel : ""))
+          text: rowOuter.metaText(Model.rowStatusMeta(rowOuter.modelData))
+        }
+
+        // The row's live PROGRESS line: its own bounded, elided Text while the
+        // row's job is active.
+        Text {
+          width: parent.width
+          visible: rowOuter.jobActive && rowOuter.progressLabel !== ""
+          textFormat: Text.StyledText
+          elide: Text.ElideRight
+          color: rowOuter.dim
+          font.family: rowOuter.fontFamily
+          font.pixelSize: Style.font.caption
+          text: rowOuter.metaText(
+            Model.rowProgressMeta(rowOuter.progressLabel))
         }
 
         // Configured update source under the row's meta. Hidden while this
-        // row's job runs so the live progress line keeps priority.
+        // row's job runs so the live progress line takes its slot.
         Text {
           visible: !rowOuter.jobActive
           text: Model.sourceLine(rowOuter.modelData, rowOuter.strings)

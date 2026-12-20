@@ -103,14 +103,14 @@ export function run() {
       Model.forceQuitBody("a%1b", 2)
       === "a%1b is running — 2 processes will be closed to apply the update.")
 
-    // -- row meta lines: two bounded, elided StyledTexts --------------------
+    // -- row meta lines: bounded, elided StyledTexts ------------------------
     // The row's meta used to be ONE segment list (version · running dot ·
     // pending release · job progress) rendered as one StyledText: the update
     // status read as part of the version and grew into the row's action
-    // buttons, so it has its own line now (issue #51). Model.rowIdentityMeta
-    // and Model.rowStatusMeta own the two lists; each line stays ONE
-    // bounded, elided Text (a Row of separate Texts has no width bound and
-    // painted over the buttons — v0.9.1).
+    // buttons, so it has its own line now (issue #51). Model.rowIdentityMeta,
+    // Model.rowStatusMeta and Model.rowProgressMeta own the lists; each line
+    // stays ONE bounded, elided Text (a Row of separate Texts has no width
+    // bound and painted over the buttons — v0.9.1).
     {
       const item = Model.parseListJson(JSON.stringify({
         schema_version: 1,
@@ -119,21 +119,28 @@ export function run() {
           available_version: "v1.4.237", running: true }]
       })).items[0]
       const identity = Model.rowIdentityMeta(item)
-      const status = Model.rowStatusMeta(item, "0% · 0 B / 232.1 MB")
+      const status = Model.rowStatusMeta(item)
       check("#row-meta: the identity line is the version and the running state",
         identity.map((s) => s.text).join("|") === "1.4.235|running",
         identity.map((s) => s.text).join("|"))
       check("#row-meta: the identity line's accent flags",
         identity.map((s) => s.accent).join(",") === "false,true",
         identity.map((s) => s.accent).join(","))
-      check("#row-meta: the status line is the pending release and the progress",
-        status.map((s) => s.text).join("|") === "v1.4.237 available|0% · 0 B / 232.1 MB",
+      check("#row-meta: the status line is the pending release alone",
+        status.length === 1
+        && status[0].text === "v1.4.237 available"
+        && status[0].accent === true,
         status.map((s) => s.text).join("|"))
-      check("#row-meta: the status line's accent flags",
-        status.map((s) => s.accent).join(",") === "true,true",
-        status.map((s) => s.accent).join(","))
-      check("#row-meta: no progress label means no progress segment",
-        Model.rowStatusMeta(item, "").length === 1)
+      check("#row-meta: the status line never includes progress text",
+        !status.some((s) => /%|MB/.test(s.text)),
+        status.map((s) => s.text).join("|"))
+      check("#row-meta: live progress is its own one-segment line",
+        JSON.stringify(Model.rowProgressMeta("22% · 39.0 MB / 176.8 MB"))
+          === JSON.stringify([{ text: "22% · 39.0 MB / 176.8 MB", accent: true }]))
+      check("#row-meta: blank or missing progress yields no progress segments",
+        Model.rowProgressMeta("").length === 0
+        && Model.rowProgressMeta(null).length === 0
+        && Model.rowProgressMeta(undefined).length === 0)
       const quiet = Model.parseListJson(JSON.stringify({
         schema_version: 1,
         installed: [{ desktop_id: "q.desktop", name: "Quiet",
@@ -143,12 +150,12 @@ export function run() {
         Model.rowIdentityMeta(quiet).length === 1
         && Model.rowIdentityMeta(quiet)[0].text === "2.1.2")
       check("#row-meta: a plain row has no status line at all",
-        Model.rowStatusMeta(quiet, "").length === 0)
+        Model.rowStatusMeta(quiet).length === 0)
       check("#row-meta: missing item yields no segments",
         Model.rowIdentityMeta(null).length === 0
         && Model.rowIdentityMeta(undefined).length === 0
-        && Model.rowStatusMeta(null, "50%").length === 0
-        && Model.rowStatusMeta(undefined, "").length === 0)
+        && Model.rowStatusMeta(null).length === 0
+        && Model.rowStatusMeta(undefined).length === 0)
       check("#row-meta: markup in user data is escaped, not interpreted",
         Model.escapeHtml('<b>a & b</b>') === "&lt;b&gt;a &amp; b&lt;/b&gt;")
       check("#row-meta: escapeHtml tolerates null/undefined/number",

@@ -23,6 +23,7 @@ BarWidget {
   // counts into reactive properties whenever the store changes.
   property int installedCount: 0
   property int updateCount: 0
+  property int launchOfferCount: 0
   property var unsubscribe: null
 
   // Current Backend.run context for the one-shot startup sync (null while
@@ -58,6 +59,7 @@ BarWidget {
   function syncFromModel() {
     installedCount = Model.installedCount()
     updateCount = Model.updateCount()
+    launchOfferCount = Model.launchOfferCount()
   }
 
   // ---- panel lifecycle forwarding (to the shell's panel loader) ----------
@@ -146,9 +148,11 @@ BarWidget {
     // The actionable number (pending updates) wins over the installed count.
     tooltipText: root.updateCount > 0
       ? Model.formatCount(root.updateCount, Model.strings.updatesAvailable)
-      : (root.installedCount > 0
-        ? Model.formatCount(root.installedCount, Model.strings.barTooltipCount)
-        : Model.strings.barTooltip)
+      : (root.launchOfferCount > 0
+        ? Model.strings.barTooltipLaunch
+        : (root.installedCount > 0
+          ? Model.formatCount(root.installedCount, Model.strings.barTooltipCount)
+          : Model.strings.barTooltip))
 
     Row {
       id: barContent
@@ -160,6 +164,15 @@ BarWidget {
         size: Style.bar.iconCanvas
         strokeWidth: 1.75
         color: root.effectiveDropColor
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Rectangle {
+        visible: root.launchOfferCount > 0
+        width: 6
+        height: 6
+        radius: 3
+        color: Color.accent
         anchors.verticalCenter: parent.verticalCenter
       }
 

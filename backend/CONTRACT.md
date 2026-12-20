@@ -947,6 +947,67 @@ Real example output (update available, first run, notification delivered):
 
 Second run with no change: same shape, `"notified": false`.
 
+### `--scan-launched [--json]`
+
+Stateless scan of running local AppImages. It reads `/proc` once per call
+(no daemon, no polling, no subprocess) and reports each process whose
+`/proc/<pid>/exe` is a regular file with an AppImage ELF header
+(`get_appimage_type` reports `1` or `2`), skipping:
+
+- the backend process itself; entries whose exe is missing, relative, or
+  ends in ` (deleted)`; unreadable processes;
+- files whose realpath is recorded as an integrated app in `apps.ini`
+  (`appimage_path` or `file_path`);
+- files dismissed by `--dismiss-launch` whose recorded identity
+  (`mtime_ns` and `size`) still matches the file on disk. A replaced or
+  updated file has a new identity and is offered again.
+
+Candidates are deduplicated by realpath (lowest pid wins) and sorted by
+`path` lexicographically. An unreadable `apps.ini` is logged and treated
+as no integrated apps; a missing or unreadable `/proc` yields an empty
+list. This verb has no side effects and always exits 0 unless the usage
+is wrong.
+
+- JSON (exact shape):
+
+```json
+{"schema_version": 1, "launches": [{"path": "/home/user/Downloads/tool.AppImage", "name": "tool.AppImage", "pid": 1234, "started": 12345678}]}
+```
+
+  `path` is the realpath, `name` its basename, `pid` the owning process
+  pid, and `started` field 22 of `/proc/<pid>/stat` (`0` when unreadable).
+- Plain text: one `<pid>\t<path>` line per launch; nothing at all when the
+  list is empty.
+
+Usage is event-triggered (for example, when the panel refreshes its list
+after a launch) rather than by a background daemon or poller.
+
+### `--dismiss-launch <path> [--json]`
+
+Records the current identity of the AppImage at `<path>` so
+`--scan-launched` stops offering it until the file changes. `<path>` is
+expanded (`~`), made absolute and resolved to its realpath, and must be an
+existing regular file; a missing or non-regular path is an operation
+error. Additional arguments or unknown flags are usage errors.
+
+The dismissal record lives at
+`$XDG_STATE_HOME/io.github.glasschan.appimage/dismissed-launches.json`
+(mode 0600, written atomically under its `.lock` sibling), schema:
+
+```json
+{"schema_version": 1, "dismissed": {"/home/user/Downloads/tool.AppImage": {"mtime_ns": 123456789, "size": 1048576}}}
+```
+
+Saving prunes entries whose realpath no longer exists and caps the record
+at the most recent 200 entries (insertion order). Identity re-arm rule: an
+entry matches only while both `mtime_ns` and `size` equal the file's
+current values; replacing or updating the file re-arms the launch.
+
+- JSON: `{"schema_version": 1, "result": "dismissed", "path": "<realpath>"}`
+  (exit 0); errors print the standard error document (missing path / bad
+  flags exit 2, filesystem failures exit 1).
+- Plain text: `Dismissed launches of <realpath>` (exit 0).
+
 ### `--pick-file [--json]`
 
 Opens a native **single-file, AppImage-filtered** file dialog and prints
@@ -1401,6 +1462,7 @@ meaning, so readers that ignore unknown keys are unaffected
 | `$XDG_CONFIG_HOME/io.github.glasschan.appimage/updates-state.json` | Per-app pending-update record (desktop id falls back to the AppImage basename), one entry per app: `{"signature": "<available_version>|<download_size>", "installable": true \| false \| null, "path": "<absolute AppImage path>", "version": "<release version the source named, "" when it names none>"}`. An entry present means a pending release is known for that app; a legacy plain-signature entry is still read as pending, with no version and no verdict. Written by `--list-updates` and `--fetch-updates` (merged per app, never rebuilt wholesale, under the `updates-state.json.lock` sibling) and retired by a successful `--update`; written 0600 |
 | `$XDG_STATE_HOME/io.github.glasschan.appimage/install.lock` | Plugin-wide exclusive `flock` serializing install plan/commit (destination naming, artifact writes, apps.ini record) and explicit entry repairs (`--repair-entries`, `list_installed(repair=True)`). The state directory is created 0700 and the lock file 0600 |
 | `$XDG_STATE_HOME/io.github.glasschan.appimage/jobs/` | Background job documents (`<desktop id stem>.json`) and their size-capped logs (`<stem>.log`) written by `--update --async`; directory 0700, documents/logs 0600. A job log is also the exclusive update claim (see `--update --async`) |
+| `$XDG_STATE_HOME/io.github.glasschan.appimage/dismissed-launches.json` | Dismissal records for `--scan-launched`: `{"schema_version": 1, "dismissed": { "<realpath>": {"mtime_ns": <int>, "size": <int>} }}`. Written 0600 under its `dismissed-launches.json.lock` sibling by `--dismiss-launch`; entries are pruned when the file is gone and capped to the most recent 200. A record suppresses a launch only while both `mtime_ns` and `size` still match the file |
 | `$XDG_STATE_HOME/io.github.glasschan.appimage/sanitized-icons.json` | Per-icon verdict registry of the display gate (ticket #62): `{ "<absolute icon path>": {"v": <SANITIZER_VERSION>, "s": <size>, "m": <mtime_ns>} }`. An entry means the sanitiser version `v` proved that exact file (size + mtime_ns matched); the listing re-proves anything else and rewrites refused-but-sanitisable icons in place. Best-effort bookkeeping — missing/corrupt file costs a re-verification, never an error |
 | `$XDG_STATE_HOME/io.github.glasschan.appimage/last-sweep` | The janitor throttle marker, JSON `{"v": <SANITIZER_VERSION>, "at": <epoch>}`, stamped **after** a completed sweep — an interrupted sweep leaves the old marker so the next poll re-sweeps. The throttle holds only when `v` names the current sanitiser and `at` is inside the 300 s window; a legacy bare-float marker reads as version 0 (one forced re-sweep), and a missing/corrupt/future marker still sweeps |
 
@@ -1416,9 +1478,10 @@ isolate everything by setting `XDG_DATA_HOME`, `XDG_CONFIG_HOME`,
 ### File permissions
 
 Where implemented, plugin state and sensitive data are private:
-`settings.json`, `apps.ini`, `updates-state.json`, job documents and job
-logs are written 0600, lock files are 0600, and the plugin state dir /
-`jobs/` are created 0700 (best-effort `chmod`). Generated desktop entries
+`settings.json`, `apps.ini`, `updates-state.json`,
+`dismissed-launches.json`, job documents and job logs are written 0600,
+lock files are 0600, and the plugin state dir / `jobs/` are created 0700
+(best-effort `chmod`). Generated desktop entries
 stay 0644 so the launcher can read them; the best-effort bookkeeping
 files (`sanitized-icons.json`, `last-sweep`) follow `atomic_write`'s
 default mode. Config parent directories created by plain `makedirs` are

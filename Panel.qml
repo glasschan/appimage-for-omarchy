@@ -104,6 +104,20 @@ Panel {
   property var updateAllApps: []
   readonly property var updateAllSummary: Model.updateAllSummary(root.updateAllApps)
 
+  // Launch-integrate prompt: first unintegrated launch offered by the store.
+  // Path/name are mirrored from Model.launchOffers() in syncFromModel because
+  // the JS store has no property notifications. The offer is never
+  // auto-summoned: the panel must already be open to show the card.
+  property string launchOfferPath: ""
+  property string launchOfferName: ""
+  // Bounded --dismiss-launch queue (best effort; session dismissal is
+  // already applied in the store). Runs on its own Process/context,
+  // independent of the shared backend Process (runCtx) and of panel open
+  // state, so closing the panel never drops a pending dismissal.
+  property var launchDismissPending: []
+  readonly property int launchDismissMaxPending: 20
+  property var launchDismissCtx: null
+
   // Current Backend.run context (null while idle); the Process and Timer
   // signal handlers feed it back into lib/Backend.js.
   property var runCtx: null
@@ -372,6 +386,14 @@ Panel {
       }
     }
     if (!samePending) pendingIds = nextPending
+    // First offered launch, mirrored paired path/name. Only assign on change:
+    // the card watches launchOfferPath to move keyboard focus to Not now.
+    var offers = Model.launchOffers()
+    var firstOffer = offers && offers.length > 0 ? offers[0] : null
+    var nextOfferPath = firstOffer ? String(firstOffer.path || "") : ""
+    var nextOfferName = firstOffer ? String(firstOffer.name || "") : ""
+    if (root.launchOfferPath !== nextOfferPath) root.launchOfferPath = nextOfferPath
+    if (root.launchOfferName !== nextOfferName) root.launchOfferName = nextOfferName
     // A bar-widget drop waits here for an idle store (see
     // tryConsumePendingDrop): the sync after the last in-flight call
     // lands is the moment the pending preview can start.
@@ -391,6 +413,9 @@ Panel {
 
   function open(payloadJson) {
     Model.setMockMode(false)
+    // Panel-open fallback scan trigger: the bar/panel observes this revision
+    // and runs its one-shot launch scan on the next open.
+    Model.notePanelOpened()
     if (backendCommand.length > 0) Model.configureBackend(backendCommand)
     // Bar-widget drop handoff: the payload carries the file the user
     // dropped on the bar icon (already converted and validated there).
@@ -418,7 +443,14 @@ Panel {
     refreshJobStates()
     controller.show()
     Qt.callLater(function() {
-      if (root.opened && keyCatcher) keyCatcher.forceActiveFocus()
+      if (!root.opened) return
+      // A pending launch prompt owns the keyboard from the first frame: its
+      // default action (Not now) takes focus so Enter never integrates.
+      if (root.launchOfferPath !== "" && launchPromptCard) {
+        launchPromptCard.focusDefaultAction()
+        return
+      }
+      if (keyCatcher) keyCatcher.forceActiveFocus()
     })
     // Idle-store backstop: if nothing was in flight and nothing starts,
     // no syncFromModel fires after the one above — consume the pending
@@ -437,10 +469,15 @@ Panel {
   }
 
   // Single Escape route shared by the key catcher and every inline field's
-  // cancel signal: force-quit card > update-all card > preview > picker >
-  // source editor > settings > close panel. Inline editors dismiss before
-  // the panel so Escape/outside-click never destroys work in progress.
+  // cancel signal: launch prompt > force-quit card > update-all card >
+  // preview > picker > source editor > settings > close panel. Inline
+  // editors dismiss before the panel so Escape/outside-click never destroys
+  // work in progress.
   function routeEscape() {
+    if (root.launchOfferPath !== "") {
+      root.skipLaunchOffer()
+      return
+    }
     if (root.confirmRemoveId !== "") {
       root.confirmRemoveId = ""
       return
@@ -883,6 +920,83 @@ Panel {
   function readDropPayload(payloadJson) { return integrateCtl.readDropPayload(payloadJson) }
   function tryConsumePendingDrop() { return integrateCtl.tryConsumePendingDrop() }
 
+  // ---- launch-integrate prompt ---------------------------------------------
+  //
+  // Modal consent card over the app list. Integrate dismisses the offer and
+  // seeds the existing preview flow (nothing installs until Confirm); Not now
+  // persists the dismissal through --dismiss-launch; Esc or closing the panel
+  // is a session skip only (no backend call, no dismissal marker).
+  function confirmLaunchOffer() {
+    if (root.launchOfferPath === "") return
+    if (integrateCtl.dropBusy()) {
+      Model.setStatus(strings.operationBusy)
+      return
+    }
+    var path = root.launchOfferPath
+    Model.removeLaunchOffer(path)
+    integrateCtl.seedDropPreview(path, 0)
+  }
+
+  function skipLaunchOffer() {
+    if (root.launchOfferPath === "") return
+    Model.removeLaunchOffer(root.launchOfferPath)
+    root.focusPanelAfterLaunchPrompt()
+  }
+
+  function dismissLaunchOffer() {
+    if (root.launchOfferPath === "") return
+    var path = root.launchOfferPath
+    Model.dismissLaunchOffer(path)
+    root.queueLaunchDismiss(path)
+    root.pumpLaunchDismissQueue()
+    root.focusPanelAfterLaunchPrompt()
+  }
+
+  // Best-effort backend persistence of a session dismissal. Runs on its own
+  // dedicated Process/context (launchDismissProc), independent of runCtx and
+  // of panel open state; every outcome is silent because the store already
+  // dropped the offer.
+  function queueLaunchDismiss(path) {
+    if (path === "") return
+    var pending = root.launchDismissPending
+    for (var i = 0; i < pending.length; i++) {
+      if (pending[i] === path) return
+    }
+    if (pending.length >= root.launchDismissMaxPending) return
+    var next = pending.slice()
+    next.push(path)
+    root.launchDismissPending = next
+  }
+
+  function pumpLaunchDismissQueue() {
+    if (root.launchDismissCtx && root.launchDismissCtx.active === true) return
+    if (backendCommand.length === 0) {
+      root.launchDismissPending = []
+      return
+    }
+    if (root.launchDismissPending.length === 0) return
+    var next = root.launchDismissPending.slice()
+    var path = next.shift()
+    root.launchDismissPending = next
+    var ctx = Backend.run(launchDismissProc, launchDismissTimer, backendCommand,
+        ["--dismiss-launch", path, "--json"], { timeoutMs: 5000 },
+        function(result) {
+      root.launchDismissCtx = null
+      root.pumpLaunchDismissQueue()
+    })
+    root.launchDismissCtx = ctx && ctx.active ? ctx : null
+  }
+
+  // Return keyboard ownership to the key catcher after the prompt closes
+  // (only when no other modal/editor is owning it).
+  function focusPanelAfterLaunchPrompt() {
+    Qt.callLater(function() {
+      if (!root.opened || root.launchOfferPath !== "" || root.formEditing) return
+      if (root.forceQuitId !== "" || root.updateAllOpen) return
+      if (root.keyCatcherRef) root.keyCatcherRef.forceActiveFocus()
+    })
+  }
+
   // In-panel notices (status line and error banner) are VISIT-scoped, not
   // store-scoped (reported 2026-11-20): the store outlives this QML object,
   // so a notice left showing at close was re-mirrored on every reopen.
@@ -940,6 +1054,11 @@ Panel {
   // press re-arms recovery.
   onOpenedChanged: {
     if (!root.opened) {
+      // Closing the panel while the launch prompt is open is a session skip
+      // only: never persist a dismissal from a close.
+      if (root.launchOfferPath !== "") {
+        Model.removeLaunchOffer(root.launchOfferPath)
+      }
       stopPythonRecovery()
       // A bar-widget drop not yet consumed dies with the panel: a later
       // open must never surface a stale gesture as a fresh preview card.
@@ -990,6 +1109,33 @@ Panel {
     interval: root.launchSettleMs
     repeat: false
     onTriggered: root.refresh()
+  }
+
+  // Dedicated --dismiss-launch Process/context: independent of the shared
+  // backendProc (runCtx) and of panel open state.
+  Process {
+    id: launchDismissProc
+    command: []
+    stdout: StdioCollector {
+      id: launchDismissStdout
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.launchDismissCtx, "stdout", data) }
+    }
+    stderr: StdioCollector {
+      id: launchDismissStderr
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.launchDismissCtx, "stderr", data) }
+    }
+    onStarted: Backend.markStarted(root.launchDismissCtx)
+    onExited: function(exitCode) {
+      Backend.handleExit(root.launchDismissCtx, exitCode, launchDismissStdout.text, launchDismissStderr.text)
+    }
+  }
+
+  Timer {
+    id: launchDismissTimer
+    repeat: false
+    onTriggered: Backend.handleTimeout(root.launchDismissCtx)
   }
 
   // Periodic re-list while the panel is open and idle: a row's "● running"
@@ -1122,6 +1268,13 @@ Panel {
         // the batch the card names. Disabled consent confirmations refuse
         // without dismissing the card.
         onActivateRequested: {
+          if (root.launchOfferPath !== "") {
+            // The launch prompt is blocking: Enter must never confirm
+            // Integrate or fall through to another card. Park focus on its
+            // default Not now action instead.
+            if (launchPromptCard) launchPromptCard.focusDefaultAction()
+            return
+          }
           if (root.forceQuitId !== "") {
             // Same predicate as ForceQuitCard's confirm button.
             if (root.jobActive(root.forceQuitId)) {
@@ -1147,8 +1300,8 @@ Panel {
           // or dismissed (a refresh racing the fetch would only earn the
           // shared-process "busy" banner). The force-quit card is modal in
           // the same way while it asks — and so is the "Update all" card.
-          if (root.forceQuitId !== "" || root.updateAllOpen
-              || root.previewOpen || root.busyPreview) return
+          if (root.launchOfferPath !== "" || root.forceQuitId !== ""
+              || root.updateAllOpen || root.previewOpen || root.busyPreview) return
           if (t === "r" || t === "R") root.refresh()
           else if (t === "i" || t === "I") root.integrateRequested()
           else if (t === "u" || t === "U") root.checkUpdates()
@@ -1507,6 +1660,7 @@ Panel {
         id: modalScrim
         anchors.fill: parent
         visible: root.forceQuitId !== "" || root.updateAllOpen
+          || root.launchOfferPath !== ""
         color: Util.alpha(Color.background, 0.55)
 
         MouseArea {
@@ -1553,6 +1707,20 @@ Panel {
             controlHeight: root.controlHeight
             onConfirmed: root.confirmUpdateAll()
             onDismissed: root.dismissUpdateAll()
+          }
+
+          LaunchPromptCard {
+            id: launchPromptCard
+            open: root.launchOfferPath !== ""
+            appName: root.launchOfferName
+            appPath: root.launchOfferPath
+            strings: root.strings
+            foreground: root.foreground
+            dim: root.dim
+            fontFamily: root.fontFamily
+            controlHeight: root.controlHeight
+            onConfirmed: root.confirmLaunchOffer()
+            onDismissed: root.dismissLaunchOffer()
           }
         }
       }
@@ -1616,6 +1784,17 @@ Panel {
 
 
   onIntegrateRequested: openPicker()
+
+  // Prompt appearing while the panel is already open (e.g. a scan result or
+  // removing the first offer promotes the next): move focus to Not now.
+  onLaunchOfferPathChanged: {
+    if (root.launchOfferPath === "") return
+    Qt.callLater(function() {
+      if (root.launchOfferPath !== "" && launchPromptCard) {
+        launchPromptCard.focusDefaultAction()
+      }
+    })
+  }
 
   // JS-library state carries no property notifications, so statusText is
   // mirrored by syncFromModel — this observer is the panel's one hook on
