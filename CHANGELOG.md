@@ -4,7 +4,7 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
-### Unreleased
+### 0.17.0
 
 - **Prompt to integrate AppImages launched outside the plugin.** Launching
   an AppImage that is not in the app list raises a desktop notification and
