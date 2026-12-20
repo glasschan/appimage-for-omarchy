@@ -45,6 +45,13 @@ You always get a preview first: the app's name and version, where it will be
 installed, and how the download will be checked. **Confirm** installs it,
 **Esc** backs out. Nothing is downloaded or installed before that.
 
+If you open an AppImage outside the plugin, it offers to integrate it: a
+desktop notification and an accent dot on the bar, then an **Integrate** /
+**Not now** card when the panel is opened (Integrate goes through the same
+preview first; Not now remembers that file until it is replaced). Detection
+is event-driven from Hyprland window events plus a scan on panel open — no
+polling and no daemon.
+
 ### Launch, update, remove
 
 - **Launch** starts the app from its row. A row shows a dot while the app is

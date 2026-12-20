@@ -4,6 +4,20 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### Unreleased
+
+- **Prompt to integrate AppImages launched outside the plugin.** Launching
+  an AppImage that is not in the app list raises a desktop notification and
+  an accent dot on the bar, and the panel shows an Integrate / Not now card
+  when opened. Integrate runs the usual preview first; Not now remembers
+  that file (a replaced file asks again). Detection is event-driven from
+  Hyprland's `openwindow` event (plus a scan on panel open), so there is no
+  polling and no daemon. Backend: new `--scan-launched` and
+  `--dismiss-launch` commands.
+- **Update progress on its own row line.** A running update now renders its
+  percentage and downloaded/total bytes on a separate line below the
+  pending-release status instead of sharing that line.
+
 ### 0.16.0
 
 - **Settings card Save and Cancel work again.** Cancel and Escape no
