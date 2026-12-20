@@ -110,13 +110,13 @@ Panel {
   // auto-summoned: the panel must already be open to show the card.
   property string launchOfferPath: ""
   property string launchOfferName: ""
-  // Bounded --dismiss-launch retry queue (best effort; session dismissal is
-  // already applied in the store). One entry per busy path, max attempts.
+  // Bounded --dismiss-launch queue (best effort; session dismissal is
+  // already applied in the store). Runs on its own Process/context,
+  // independent of the shared backend Process (runCtx) and of panel open
+  // state, so closing the panel never drops a pending dismissal.
   property var launchDismissPending: []
-  property var launchDismissAttempts: ({})
-  readonly property int launchDismissMaxAttempts: 3
   readonly property int launchDismissMaxPending: 20
-  readonly property int launchDismissRetryMs: 750
+  property var launchDismissCtx: null
 
   // Current Backend.run context (null while idle); the Process and Timer
   // signal handlers feed it back into lib/Backend.js.
@@ -947,36 +947,15 @@ Panel {
     if (root.launchOfferPath === "") return
     var path = root.launchOfferPath
     Model.dismissLaunchOffer(path)
-    root.attemptLaunchDismiss(path)
+    root.queueLaunchDismiss(path)
+    root.pumpLaunchDismissQueue()
     root.focusPanelAfterLaunchPrompt()
   }
 
-  // Best-effort backend persistence of a session dismissal. A busy shared
-  // Process (wait/busy) parks the path in a bounded retry list; every other
-  // outcome is silent because the store already dropped the offer.
-  function attemptLaunchDismiss(path) {
-    if (path === "") return
-    var attempts = (root.launchDismissAttempts[path] || 0) + 1
-    if (attempts > root.launchDismissMaxAttempts) {
-      delete root.launchDismissAttempts[path]
-      return
-    }
-    root.launchDismissAttempts[path] = attempts
-    callBackend(["--dismiss-launch", path, "--json"], { timeoutMs: 5000 },
-        function(result) {
-      if (result && (result.wait === true || result.error === "busy")) {
-        if (root.launchDismissAttempts[path] >= root.launchDismissMaxAttempts) {
-          delete root.launchDismissAttempts[path]
-          return
-        }
-        root.queueLaunchDismiss(path)
-        launchDismissRetryTimer.restart()
-        return
-      }
-      delete root.launchDismissAttempts[path]
-    })
-  }
-
+  // Best-effort backend persistence of a session dismissal. Runs on its own
+  // dedicated Process/context (launchDismissProc), independent of runCtx and
+  // of panel open state; every outcome is silent because the store already
+  // dropped the offer.
   function queueLaunchDismiss(path) {
     if (path === "") return
     var pending = root.launchDismissPending
@@ -987,6 +966,25 @@ Panel {
     var next = pending.slice()
     next.push(path)
     root.launchDismissPending = next
+  }
+
+  function pumpLaunchDismissQueue() {
+    if (root.launchDismissCtx && root.launchDismissCtx.active === true) return
+    if (backendCommand.length === 0) {
+      root.launchDismissPending = []
+      return
+    }
+    if (root.launchDismissPending.length === 0) return
+    var next = root.launchDismissPending.slice()
+    var path = next.shift()
+    root.launchDismissPending = next
+    var ctx = Backend.run(launchDismissProc, launchDismissTimer, backendCommand,
+        ["--dismiss-launch", path, "--json"], { timeoutMs: 5000 },
+        function(result) {
+      root.launchDismissCtx = null
+      root.pumpLaunchDismissQueue()
+    })
+    root.launchDismissCtx = ctx && ctx.active ? ctx : null
   }
 
   // Return keyboard ownership to the key catcher after the prompt closes
@@ -1113,26 +1111,31 @@ Panel {
     onTriggered: root.refresh()
   }
 
-  // Single-shot retry for parked --dismiss-launch calls (busy shared Process).
-  Timer {
-    id: launchDismissRetryTimer
-    interval: root.launchDismissRetryMs
-    repeat: false
-    onTriggered: {
-      if (!root.opened) {
-        root.launchDismissPending = []
-        root.launchDismissAttempts = ({})
-        return
-      }
-      if (root.launchDismissPending.length === 0) return
-      var next = root.launchDismissPending.slice()
-      var path = next.shift()
-      root.launchDismissPending = next
-      root.attemptLaunchDismiss(path)
-      if (root.launchDismissPending.length > 0) {
-        launchDismissRetryTimer.restart()
-      }
+  // Dedicated --dismiss-launch Process/context: independent of the shared
+  // backendProc (runCtx) and of panel open state.
+  Process {
+    id: launchDismissProc
+    command: []
+    stdout: StdioCollector {
+      id: launchDismissStdout
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.launchDismissCtx, "stdout", data) }
     }
+    stderr: StdioCollector {
+      id: launchDismissStderr
+      waitForEnd: true
+      onRead: function(data) { Backend.feedStream(root.launchDismissCtx, "stderr", data) }
+    }
+    onStarted: Backend.markStarted(root.launchDismissCtx)
+    onExited: function(exitCode) {
+      Backend.handleExit(root.launchDismissCtx, exitCode, launchDismissStdout.text, launchDismissStderr.text)
+    }
+  }
+
+  Timer {
+    id: launchDismissTimer
+    repeat: false
+    onTriggered: Backend.handleTimeout(root.launchDismissCtx)
   }
 
   // Periodic re-list while the panel is open and idle: a row's "● running"
@@ -1714,7 +1717,6 @@ Panel {
             strings: root.strings
             foreground: root.foreground
             dim: root.dim
-            urgent: root.urgent
             fontFamily: root.fontFamily
             controlHeight: root.controlHeight
             onConfirmed: root.confirmLaunchOffer()

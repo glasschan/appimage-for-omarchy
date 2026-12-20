@@ -19,7 +19,6 @@ BorderSurface {
   property var strings
   property color foreground
   property color dim
-  property color urgent
   property string fontFamily
   property real controlHeight
 
