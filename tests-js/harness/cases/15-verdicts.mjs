@@ -33,9 +33,9 @@ export function run() {
   check("#39 the badge excludes a non-installable update",
     Model.updateCount() === 1, String(Model.updateCount()))
   const unverifiableSegs = Model.rowStatusMeta(
-    Model.findItem("gitlabapp.desktop"), "").map((s) => s.text)
+    Model.findItem("gitlabapp.desktop")).map((s) => s.text)
   const verifiableSegs = Model.rowStatusMeta(
-    Model.findItem("githubapp.desktop"), "").map((s) => s.text)
+    Model.findItem("githubapp.desktop")).map((s) => s.text)
   check("#39 a non-installable row says cannot verify",
     unverifiableSegs.includes(Model.strings.cannotVerify), unverifiableSegs.join("|"))
   check("#39 a non-installable row drops the pending release",
@@ -212,7 +212,7 @@ export function run() {
       Model.findItem("pending.desktop").installable === false
       && Model.findItem("pending.desktop").hasUpdate === true)
     check("#50 a refused verdict says cannot verify",
-      Model.rowStatusMeta(Model.findItem("pending.desktop"), "")
+      Model.rowStatusMeta(Model.findItem("pending.desktop"))
         .map((s) => s.text).includes(Model.strings.cannotVerify))
 
     // An opted-in plain static source reports verification "size": the
@@ -222,9 +222,10 @@ export function run() {
       verification: "size" })
     Model.setItems([optedIn])
     const optedInSegs = Model.rowStatusMeta(
-      Model.findItem("pending.desktop"), "").map((s) => s.text)
+      Model.findItem("pending.desktop")).map((s) => s.text)
     check("#50 an opted-in size verdict is tagged unverified",
-      optedInSegs.includes(Model.strings.unverified), optedInSegs.join("|"))
+      optedInSegs.join("|") === "v2.0 available|unverified",
+      optedInSegs.join("|"))
     check("#50 an opted-in size verdict keeps the pending release",
       optedInSegs.some((t) => t.indexOf("available") !== -1), optedInSegs.join("|"))
     check("#50 an opted-in size verdict counts as an update",
@@ -240,12 +241,12 @@ export function run() {
       verification: "size" })
     Model.setItems([versionlessOptedIn])
     const versionlessSegs = Model.rowStatusMeta(
-      Model.findItem("pending.desktop"), "").map((s) => s.text)
+      Model.findItem("pending.desktop")).map((s) => s.text)
     check("#50 a versionless opted-in verdict still says update available",
       versionlessSegs.includes(Model.strings.updateAvailableNoVersion),
       versionlessSegs.join("|"))
     check("#50 a versionless opted-in verdict carries the unverified tag",
-      versionlessSegs.includes(Model.strings.unverified),
+      versionlessSegs.join("|") === "update available|unverified",
       versionlessSegs.join("|"))
     check("#50 a versionless opted-in verdict counts as an update",
       Model.updateCount() === 1
