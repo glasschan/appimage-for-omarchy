@@ -4,6 +4,16 @@ Release notes for AppImage for Omarchy, newest first. The current version
 lives in `manifest.json`; GitHub Releases also publishes auto-generated notes
 for each tag.
 
+### 0.18.0
+
+- **Alpha-tinted icons paint again.** Qt's SVG rasterizer drops strokes
+  written as an 8-digit ARGB hex or an rgba() string, so any Tabler icon
+  tinted with alpha vanished. A disabled action button dims its icon to
+  alpha 0.4 — during an update the row's update and remove buttons
+  disappeared instead of dimming, and the dimmed empty-state glyphs
+  vanished too. Icons now tint with an opaque RGB hex and carry alpha on
+  the Image.
+
 ### 0.17.0
 
 - **Prompt to integrate AppImages launched outside the plugin.** Launching
