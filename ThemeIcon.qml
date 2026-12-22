@@ -82,15 +82,33 @@ Item {
   onNameChanged: loadSvg(false)
   Component.onCompleted: loadSvg(false)
 
+  // Qt's SVG renderer drops strokes whose color is an 8-digit ARGB hex or
+  // rgba() string, so an alpha-tinted icon paints nothing. Tint the SVG with
+  // an opaque RGB hex and carry the color's alpha on the Image instead.
+  readonly property string tintHex: {
+    var c = root.color
+    function hex(v) {
+      var n = Math.round(Math.max(0, Math.min(1, Number(v))) * 255)
+      return (n < 16 ? "0" : "") + n.toString(16)
+    }
+    return "#" + hex(c.r) + hex(c.g) + hex(c.b)
+  }
+
+  readonly property real tintAlpha: {
+    var a = Number(root.color.a)
+    return isFinite(a) ? Math.max(0, Math.min(1, a)) : 1
+  }
+
   readonly property string iconSource: {
     // svgText is the binding's completion signal; the cache owns the encode.
     if (svgText === "") return ""
-    return ThemeIconCache.iconSource(root.name, root.color, root.strokeWidth)
+    return ThemeIconCache.iconSource(root.name, root.tintHex, root.strokeWidth)
   }
 
   Image {
     anchors.fill: parent
     fillMode: Image.PreserveAspectFit
+    opacity: root.tintAlpha
     source: root.iconSource
     sourceSize.width: Math.max(1, Math.ceil(root.width * root.sourceScale))
     sourceSize.height: Math.max(1, Math.ceil(root.height * root.sourceScale))
